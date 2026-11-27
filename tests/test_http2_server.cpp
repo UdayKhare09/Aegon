@@ -213,6 +213,100 @@ int main() {
         std::cout << "  -> PASS: Per-listener H1Tls, H2, H3, ALPN, and dynamic Alt-Svc verified\n";
     }
 
+    std::cout << "\n[TEST 6] Testing coalesced RST_STREAM + DATA on h2c (RFC 9113 5.1/8)...\n";
+    {
+        constexpr uint16_t H2C_PORT = 19881;
+        Router r;
+        r.get("/health", [](Context& ctx) { ctx.res().text("ok"); });
+        Server s(std::move(r));
+        s.listen(H2C_PORT, "127.0.0.1", Protocol::H2c);
+        std::thread t([&]() { s.run(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+        aegon::core::os_socket_t fd = socket(AF_INET, SOCK_STREAM, 0);
+        assert(aegon::core::is_valid_socket(fd));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(H2C_PORT);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        int rc = connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        assert(rc == 0);
+        (void)rc;
+
+        auto append_frame = [](std::string& dst, uint8_t type, uint8_t flags, uint32_t sid, std::string_view payload) {
+            uint32_t len = static_cast<uint32_t>(payload.size());
+            char hdr[9]{
+                static_cast<char>((len >> 16) & 0xFF),
+                static_cast<char>((len >> 8) & 0xFF),
+                static_cast<char>(len & 0xFF),
+                static_cast<char>(type),
+                static_cast<char>(flags),
+                static_cast<char>((sid >> 24) & 0x7F),
+                static_cast<char>((sid >> 16) & 0xFF),
+                static_cast<char>((sid >> 8) & 0xFF),
+                static_cast<char>(sid & 0xFF)
+            };
+            dst.append(hdr, 9);
+            dst.append(payload);
+        };
+
+        // Coalesce PREFACE + SETTINGS + HEADERS(1, no END_STREAM) + RST_STREAM(1, CANCEL=8) + DATA(1, END_STREAM)
+        std::string pkt = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        append_frame(pkt, 0x4, 0x0, 0, {}); // empty SETTINGS
+        const char hpack_get[] = "\x82\x86\x04\x07/health";
+        append_frame(pkt, 0x1, 0x4, 1, std::string_view(hpack_get, sizeof(hpack_get) - 1)); // HEADERS END_HEADERS
+        const char rst_payload[] = "\x00\x00\x00\x08"; // CANCEL
+        append_frame(pkt, 0x3, 0x0, 1, std::string_view(rst_payload, 4)); // RST_STREAM(1)
+        append_frame(pkt, 0x0, 0x1, 1, "hello"); // DATA(1, END_STREAM)
+
+        send(fd, pkt.data(), pkt.size(), 0);
+
+        struct timeval tv{1, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        bool saw_stream_closed_rst = false;
+        std::string rx;
+        char buf[512]{};
+        for (int iter = 0; iter < 8 && !saw_stream_closed_rst; ++iter) {
+            ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            rx.append(buf, static_cast<size_t>(n));
+            size_t off = 0;
+            while (off + 9 <= rx.size()) {
+                uint32_t flen = (static_cast<uint8_t>(rx[off]) << 16) |
+                                (static_cast<uint8_t>(rx[off + 1]) << 8) |
+                                static_cast<uint8_t>(rx[off + 2]);
+                uint8_t ftype = static_cast<uint8_t>(rx[off + 3]);
+                uint32_t fsid = ((static_cast<uint8_t>(rx[off + 5]) & 0x7Fu) << 24) |
+                                (static_cast<uint8_t>(rx[off + 6]) << 16) |
+                                (static_cast<uint8_t>(rx[off + 7]) << 8) |
+                                static_cast<uint8_t>(rx[off + 8]);
+                if (off + 9 + flen > rx.size()) break;
+                if (ftype == 0x03 && fsid == 1 && flen == 4) {
+                    uint32_t err = (static_cast<uint8_t>(rx[off + 9]) << 24) |
+                                   (static_cast<uint8_t>(rx[off + 10]) << 16) |
+                                   (static_cast<uint8_t>(rx[off + 11]) << 8) |
+                                   static_cast<uint8_t>(rx[off + 12]);
+                    if (err == 5) { // STREAM_CLOSED
+                        saw_stream_closed_rst = true;
+                        break;
+                    }
+                }
+                off += 9 + flen;
+            }
+            if (off > 0) rx.erase(0, off);
+        }
+        assert(saw_stream_closed_rst);
+        (void)saw_stream_closed_rst;
+        aegon::core::close_socket(fd);
+
+        s.stop();
+        aegon::core::os_socket_t wake = socket(AF_INET, SOCK_STREAM, 0);
+        connect(wake, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        aegon::core::close_socket(wake);
+        if (t.joinable()) t.join();
+        std::cout << "  -> PASS: Coalesced RST_STREAM + DATA emitted RST_STREAM(STREAM_CLOSED)\n";
+    }
+
     std::cout << "\n=======================================================\n";
     std::cout << "ALL HTTP/2 TESTS & BENCHMARKS PASSED SUCCESSFULLY!\n";
     std::cout << "=======================================================\n";

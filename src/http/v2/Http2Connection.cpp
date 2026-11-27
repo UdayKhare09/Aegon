@@ -1157,6 +1157,19 @@ core::Task<bool> Http2Connection::feed_data(const void* data, size_t len) {
         rem -= 24;
     }
 
+    std::array<int32_t, 16> batch_opened{};
+    uint8_t batch_opened_n = 0;
+    std::array<int32_t, 16> batch_closed{};
+    uint8_t batch_closed_n = 0;
+    int32_t batch_max_opened_sid = max_remote_stream_id_;
+    bool batch_opened_overflow = false;
+    auto batch_contains = [](const std::array<int32_t, 16>& arr, uint8_t n, int32_t sid) noexcept {
+        for (uint8_t i = 0; i < n; ++i) {
+            if (arr[i] == sid) return true;
+        }
+        return false;
+    };
+
     while (rem >= 9) {
         auto hdr = FrameHeader::decode(p);
         size_t frame_total = 9 + hdr.length;
@@ -1182,11 +1195,24 @@ core::Task<bool> Http2Connection::feed_data(const void* data, size_t len) {
                     (void)co_await flush_outbound();
                 }
             }
+        } else if (hdr.type == FrameType::RST_STREAM) {
+            if (rem >= 13 && hdr.length == 4 && hdr.stream_id != 0) {
+                const int32_t sid = static_cast<int32_t>(hdr.stream_id);
+                const bool known_open = streams_.contains(sid) ||
+                    batch_contains(batch_opened, batch_opened_n, sid) ||
+                    (batch_opened_overflow && sid > max_remote_stream_id_ && sid <= batch_max_opened_sid);
+                if (known_open && batch_closed_n < batch_closed.size() &&
+                    !batch_contains(batch_closed, batch_closed_n, sid)) {
+                    batch_closed[batch_closed_n++] = sid;
+                }
+            }
         } else if (hdr.type == FrameType::HEADERS) {
             if (hdr.stream_id % 2 == 1) {
-                auto it = streams_.find(hdr.stream_id);
+                const int32_t sid = static_cast<int32_t>(hdr.stream_id);
+                auto it = streams_.find(sid);
                 bool is_half_closed = (it != streams_.end() && it->second->request_complete);
-                if (closed_stream_ids_.contains(hdr.stream_id) || is_half_closed) {
+                bool is_batch_closed = (batch_closed_n > 0) && batch_contains(batch_closed, batch_closed_n, sid);
+                if (closed_stream_ids_.contains(sid) || is_half_closed || is_batch_closed) {
                     // RFC 7540 §5.1: receipt of HEADERS on closed stream MUST be STREAM_CLOSED
                     last_error_code_ = NGHTTP2_STREAM_CLOSED;
                     auto goaway = make_goaway_frame(static_cast<uint32_t>(max_remote_stream_id_), NGHTTP2_STREAM_CLOSED);
@@ -1204,11 +1230,23 @@ core::Task<bool> Http2Connection::feed_data(const void* data, size_t len) {
                     (void)co_await flush_outbound();
                     co_return false;
                 }
+                if (it == streams_.end()) {
+                    if (batch_opened_n < batch_opened.size()) {
+                        batch_opened[batch_opened_n++] = sid;
+                    } else {
+                        batch_opened_overflow = true;
+                    }
+                    if (sid > batch_max_opened_sid) {
+                        batch_max_opened_sid = sid;
+                    }
+                }
             }
         } else if (hdr.type == FrameType::DATA) {
-            auto it = streams_.find(hdr.stream_id);
+            const int32_t sid = static_cast<int32_t>(hdr.stream_id);
+            auto it = streams_.find(sid);
             bool is_half_closed = (it != streams_.end() && it->second->request_complete);
-            if (closed_stream_ids_.contains(hdr.stream_id) || is_half_closed) {
+            bool is_batch_closed = (batch_closed_n > 0) && batch_contains(batch_closed, batch_closed_n, sid);
+            if (closed_stream_ids_.contains(sid) || is_half_closed || is_batch_closed) {
                 // RFC 7540 §5.1 & §6.1: DATA on closed stream MUST be stream error STREAM_CLOSED
                 auto rst = make_rst_frame(hdr.stream_id, NGHTTP2_STREAM_CLOSED);
                 outbound_buf_.append(reinterpret_cast<const char*>(rst.data()), rst.size());
