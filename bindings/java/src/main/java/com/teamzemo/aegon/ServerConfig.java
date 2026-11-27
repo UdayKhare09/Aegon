@@ -21,7 +21,6 @@ public final class ServerConfig {
     private final long maxBodySize;
     private final boolean tcpNoDelay;
     private final boolean tcpKeepAlive;
-    private final boolean enableHttp3;
 
     private ServerConfig(Builder b) {
         this.engine = b.engine;
@@ -34,7 +33,6 @@ public final class ServerConfig {
         this.maxBodySize = b.maxBodySize;
         this.tcpNoDelay = b.tcpNoDelay;
         this.tcpKeepAlive = b.tcpKeepAlive;
-        this.enableHttp3 = b.enableHttp3;
     }
 
     public static Builder builder() {
@@ -55,7 +53,6 @@ public final class ServerConfig {
     public long maxBodySize() { return maxBodySize; }
     public boolean tcpNoDelay() { return tcpNoDelay; }
     public boolean tcpKeepAlive() { return tcpKeepAlive; }
-    public boolean enableHttp3() { return enableHttp3; }
 
     /**
      * Allocates and populates an {@code aegon_server_config_t} native segment.
@@ -83,7 +80,6 @@ public final class ServerConfig {
 
             cfg.set(ValueLayout.JAVA_BOOLEAN, 56, tcpNoDelay);
             cfg.set(ValueLayout.JAVA_BOOLEAN, 57, tcpKeepAlive);
-            cfg.set(ValueLayout.JAVA_BOOLEAN, 128, enableHttp3);
             return cfg;
         } catch (Throwable t) {
             throw new RuntimeException("Failed to construct native server config: " + t.getMessage(), t);
@@ -101,7 +97,6 @@ public final class ServerConfig {
         private long maxBodySize = 16 * 1024 * 1024;
         private boolean tcpNoDelay = true;
         private boolean tcpKeepAlive = true;
-        private boolean enableHttp3 = true;
 
         public Builder engine(EngineType engine) {
             this.engine = engine;
@@ -150,11 +145,6 @@ public final class ServerConfig {
 
         public Builder tcpKeepAlive(boolean tcpKeepAlive) {
             this.tcpKeepAlive = tcpKeepAlive;
-            return this;
-        }
-
-        public Builder enableHttp3(boolean enableHttp3) {
-            this.enableHttp3 = enableHttp3;
             return this;
         }
 

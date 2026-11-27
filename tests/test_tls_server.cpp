@@ -43,7 +43,7 @@ int main() {
 
     Server server(std::move(router));
     server.enable_tls(); // Self-signed in-memory certificate with ALPN
-    server.listen(PORT, "127.0.0.1");
+    server.listen(PORT, "127.0.0.1", Protocol::H1Tls | Protocol::H2);
 
     std::thread server_thread([&]() {
         server.run();

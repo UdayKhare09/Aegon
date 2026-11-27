@@ -1,4 +1,5 @@
 #include "http/v3/Http3Connection.h"
+#include "net/tls/TlsContext.h"
 #include "http/SseStream.h"
 #include <array>
 #include <charconv>
@@ -165,6 +166,10 @@ bool Http3Connection::init(const uint8_t* dcid, size_t dcidlen, const uint8_t* s
     conn_ref_.user_data = this;
 
     SSL_set_app_data(ssl_, &conn_ref_);
+    static constexpr unsigned char ALPN_WIRE_H3[] = "\x02h3";
+    static constexpr net::tls::AlpnWireView ALPN_VIEW_H3{ALPN_WIRE_H3, sizeof(ALPN_WIRE_H3) - 1};
+    SSL_set_ex_data(ssl_, net::tls::get_alpn_wire_ex_index(),
+                    const_cast<net::tls::AlpnWireView*>(&ALPN_VIEW_H3));
     if (ngtcp2_crypto_ossl_configure_server_session(ssl_) != 0) {
         return false;
     }
@@ -188,7 +193,54 @@ bool Http3Connection::init(const uint8_t* dcid, size_t dcidlen, const uint8_t* s
     // Initialize ngtcp2 callbacks
     ngtcp2_callbacks qcb{};
     qcb.recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
-    qcb.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+    qcb.recv_crypto_data = [](ngtcp2_conn* conn, ngtcp2_encryption_level encryption_level,
+                              uint64_t offset, const uint8_t* data, size_t datalen,
+                              void* user_data) -> int {
+        auto* self = static_cast<Http3Connection*>(user_data);
+        if (encryption_level == NGTCP2_ENCRYPTION_LEVEL_INITIAL && offset == 0 && !self->client_hello_checked_) {
+            // Inspect initial ClientHello once to distinguish missing quic_transport_parameters
+            // (0x0039, RFC 9001 §8.2 -> missing_extension 109) from invalid/missing params inside it.
+            if (datalen >= 4 && data[0] == 1) {
+                size_t ch_len = (static_cast<size_t>(data[1]) << 16) |
+                                (static_cast<size_t>(data[2]) << 8) |
+                                static_cast<size_t>(data[3]);
+                if (4 + ch_len <= datalen) {
+                    self->client_hello_checked_ = true;
+                    size_t pos = 4 + 2 + 32; // version + random
+                    size_t end = 4 + ch_len;
+                    bool found_tp = false;
+                    if (pos < end) {
+                        pos += 1 + data[pos]; // legacy_session_id
+                    }
+                    if (pos + 2 <= end) {
+                        uint16_t cs_len = (static_cast<uint16_t>(data[pos]) << 8) | data[pos + 1];
+                        pos += 2 + cs_len;
+                    }
+                    if (pos < end) {
+                        pos += 1 + data[pos]; // legacy_compression_methods
+                    }
+                    if (pos + 2 <= end) {
+                        uint16_t ext_total = (static_cast<uint16_t>(data[pos]) << 8) | data[pos + 1];
+                        pos += 2;
+                        size_t ext_end = std::min(end, pos + ext_total);
+                        while (pos + 4 <= ext_end) {
+                            uint16_t ext_type = (static_cast<uint16_t>(data[pos]) << 8) | data[pos + 1];
+                            uint16_t ext_len = (static_cast<uint16_t>(data[pos + 2]) << 8) | data[pos + 3];
+                            pos += 4;
+                            if (pos + ext_len > ext_end) break;
+                            if (ext_type == 0x0039) {
+                                found_tp = true;
+                                break;
+                            }
+                            pos += ext_len;
+                        }
+                    }
+                    self->client_hello_missing_tp_ = !found_tp;
+                }
+            }
+        }
+        return ngtcp2_crypto_recv_crypto_data_cb(conn, encryption_level, offset, data, datalen, user_data);
+    };
     qcb.encrypt = ngtcp2_crypto_encrypt_cb;
     qcb.decrypt = ngtcp2_crypto_decrypt_cb;
     qcb.hp_mask = ngtcp2_crypto_hp_mask_cb;
@@ -247,7 +299,11 @@ bool Http3Connection::init(const uint8_t* dcid, size_t dcidlen, const uint8_t* s
                           uint64_t app_error_code, void* user_data, void*) -> int {
         auto* self = static_cast<Http3Connection*>(user_data);
         if (self->h3conn()) {
-            nghttp3_conn_close_stream(self->h3conn(), stream_id, app_error_code);
+            int rv = nghttp3_conn_close_stream(self->h3conn(), stream_id, app_error_code);
+            if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND) {
+                self->last_h3_error_ = rv;
+                return NGTCP2_ERR_CALLBACK_FAILURE;
+            }
         }
         if ((stream_id & 0x03) == 0) {
             ngtcp2_conn_extend_max_streams_bidi(conn, 1);
@@ -259,7 +315,11 @@ bool Http3Connection::init(const uint8_t* dcid, size_t dcidlen, const uint8_t* s
                           uint64_t app_error_code, void* user_data, void*) -> int {
         auto* self = static_cast<Http3Connection*>(user_data);
         if (self->h3conn()) {
-            nghttp3_conn_close_stream(self->h3conn(), stream_id, app_error_code);
+            int rv = nghttp3_conn_close_stream(self->h3conn(), stream_id, app_error_code);
+            if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND) {
+                self->last_h3_error_ = rv;
+                return NGTCP2_ERR_CALLBACK_FAILURE;
+            }
         }
         if ((stream_id & 0x03) == 0) {
             ngtcp2_conn_extend_max_streams_bidi(conn, 1);
@@ -272,7 +332,11 @@ bool Http3Connection::init(const uint8_t* dcid, size_t dcidlen, const uint8_t* s
                                 uint64_t app_error_code, void* user_data, void*) -> int {
         auto* self = static_cast<Http3Connection*>(user_data);
         if (self->h3conn()) {
-            nghttp3_conn_close_stream(self->h3conn(), stream_id, app_error_code);
+            int rv = nghttp3_conn_close_stream(self->h3conn(), stream_id, app_error_code);
+            if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND) {
+                self->last_h3_error_ = rv;
+                return NGTCP2_ERR_CALLBACK_FAILURE;
+            }
         }
         if ((stream_id & 0x03) == 0) {
             ngtcp2_conn_extend_max_streams_bidi(conn, 1);
@@ -1154,9 +1218,12 @@ core::Task<bool> Http3Connection::feed_datagram(std::span<const uint8_t> pkt,
         if (rv != NGTCP2_ERR_CLOSING) {
             ngtcp2_ccerr ccerr;
             ngtcp2_ccerr_default(&ccerr);
-            if (rv == NGTCP2_ERR_CRYPTO || rv == NGTCP2_ERR_DROP_CONN) {
+            if (rv == NGTCP2_ERR_CRYPTO || rv == NGTCP2_ERR_DROP_CONN ||
+                (rv == NGTCP2_ERR_REQUIRED_TRANSPORT_PARAM && client_hello_missing_tp_)) {
                 uint8_t alert = ngtcp2_conn_get_tls_alert2(qconn_);
-                if (alert == 0) alert = 109; // missing_extension per RFC 9001 §8.2
+                if (alert == 0 || (rv == NGTCP2_ERR_REQUIRED_TRANSPORT_PARAM && client_hello_missing_tp_)) {
+                    alert = 109; // missing_extension per RFC 9001 §8.2
+                }
                 ngtcp2_ccerr_set_tls_alert(&ccerr, alert, nullptr, 0);
             } else if (last_h3_error_ < 0) {
                 uint64_t app_err = nghttp3_err_infer_quic_app_error_code(last_h3_error_);

@@ -46,7 +46,6 @@ int main(void) {
     CHECK_INT_EQ(cfg.ws_auto_ping_interval_sec, 0);
     CHECK_INT_EQ(cfg.ws_ping_timeout_sec, 10);
     CHECK_INT_EQ(cfg.ws_initial_buffer_capacity, 4096);
-    CHECK(cfg.enable_http3 == true);
 
     /* 2. Error cases */
     CHECK(aegon_server_create(NULL, &cfg) == NULL);
@@ -56,8 +55,10 @@ int main(void) {
     CHECK(s_bad != NULL);
     CHECK(r_bad == NULL);
 
-    /* Invalid port */
+    /* Invalid port / invalid protocol combinations */
     CHECK_INT_EQ(aegon_server_listen(s_bad, 0, "127.0.0.1"), AEGON_ERR_INVALID_ARG);
+    CHECK_INT_EQ(aegon_server_listen_protocols(s_bad, 8080, "127.0.0.1", AEGON_PROTO_NONE, NULL), AEGON_ERR_INVALID_ARG);
+    CHECK(aegon_server_listen_protocols(s_bad, 8080, "127.0.0.1", AEGON_PROTO_H1 | AEGON_PROTO_H1_TLS, NULL) != AEGON_OK);
 
     /* Run without listener -> AEGON_ERR_STATE */
     CHECK_INT_EQ(aegon_server_run(s_bad, 1), AEGON_ERR_STATE);

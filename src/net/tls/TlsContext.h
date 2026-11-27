@@ -10,6 +10,16 @@
 namespace aegon::net::tls {
 
 /**
+ * @brief Lightweight view over wire-formatted ALPN protocol list ([len][proto]...).
+ */
+struct AlpnWireView {
+    const unsigned char* data{nullptr};
+    unsigned int len{0};
+};
+
+int get_alpn_wire_ex_index() noexcept;
+
+/**
  * @brief Manages OpenSSL SSL_CTX configuration, TLS 1.3/1.2 parameters,
  * ALPN protocol selection, certificate lifecycle, and in-memory self-signed generation.
  */

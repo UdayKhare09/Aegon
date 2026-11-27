@@ -68,8 +68,6 @@ void copy_server_config(aegon::http::ServerConfig& target, const aegon_server_co
     if (AEGON_HAS_FIELD(ws_ping_timeout_sec)) target.websocket.ping_timeout_sec = cfg->ws_ping_timeout_sec;
     if (AEGON_HAS_FIELD(ws_initial_buffer_capacity)) target.websocket.initial_buffer_capacity = cfg->ws_initial_buffer_capacity;
 
-    if (AEGON_HAS_FIELD(enable_http3)) target.enable_http3 = cfg->enable_http3;
-
     #undef AEGON_HAS_FIELD
 }
 
@@ -108,8 +106,6 @@ void aegon_server_config_init(aegon_server_config_t* cfg) {
     cfg->ws_auto_ping_interval_sec = 0;
     cfg->ws_ping_timeout_sec = 10;
     cfg->ws_initial_buffer_capacity = 4096;
-
-    cfg->enable_http3 = true;
 }
 
 aegon_server_t* aegon_server_create(aegon_router_t** router,
@@ -174,9 +170,12 @@ aegon_err_t aegon_server_listen(aegon_server_t* server, uint16_t port,
     } AEGON_C_CATCH
 }
 
-aegon_err_t aegon_server_listen_tls(aegon_server_t* server, uint16_t port,
-                                    const char* host) {
-    if (!server || port == 0) return AEGON_ERR_INVALID_ARG;
+aegon_err_t aegon_server_listen_protocols(aegon_server_t* server,
+                                          uint16_t port,
+                                          const char* host,
+                                          aegon_protocol_t protocols,
+                                          const char* alt_svc) {
+    if (!server || port == 0 || protocols == AEGON_PROTO_NONE) return AEGON_ERR_INVALID_ARG;
     auto* h = aegon::c::to_server_handle(server);
     if (!h || !h->server) return AEGON_ERR_INVALID_ARG;
     if (h->server->is_running() || h->async_running.load()) {
@@ -184,7 +183,13 @@ aegon_err_t aegon_server_listen_tls(aegon_server_t* server, uint16_t port,
     }
 
     AEGON_C_TRY {
-        h->server->listen_tls(port, host ? host : "0.0.0.0");
+        aegon::http::Server::ListenerConfig lcfg{
+            .port = port,
+            .host = host ? host : "0.0.0.0",
+            .protocols = static_cast<aegon::http::Protocol>(protocols),
+            .alt_svc = alt_svc ? std::optional<std::string>(alt_svc) : std::nullopt,
+        };
+        h->server->listen(std::move(lcfg));
         return AEGON_OK;
     } AEGON_C_CATCH
 }

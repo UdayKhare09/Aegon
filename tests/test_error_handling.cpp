@@ -38,7 +38,44 @@ void test_startup_misconfiguration() {
         assert(threw);
     }
 
-    std::cout << "  -> PASS: Startup diagnostics caught port & TLS misconfigurations.\n";
+    // 3. Invalid listener protocol combinations & missing listeners / TLS
+    {
+        Server server;
+        bool threw_none = false;
+        try {
+            server.listen(8080, Protocol::None);
+        } catch (const std::runtime_error&) {
+            threw_none = true;
+        }
+        assert(threw_none);
+
+        bool threw_mix = false;
+        try {
+            server.listen(8080, Protocol::H1 | Protocol::H1Tls);
+        } catch (const std::runtime_error&) {
+            threw_mix = true;
+        }
+        assert(threw_mix);
+
+        bool threw_empty = false;
+        try {
+            server.run();
+        } catch (const std::runtime_error&) {
+            threw_empty = true;
+        }
+        assert(threw_empty);
+
+        server.listen(8443, Protocol::H2);
+        bool threw_no_tls = false;
+        try {
+            server.run();
+        } catch (const std::runtime_error&) {
+            threw_no_tls = true;
+        }
+        assert(threw_no_tls);
+    }
+
+    std::cout << "  -> PASS: Startup diagnostics caught port, protocol, & TLS misconfigurations.\n";
 }
 
 void test_default_500_recovery() {

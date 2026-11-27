@@ -259,15 +259,14 @@ int main(int argc, char* argv[]) {
     uint16_t port_h2    = base_port + 2;
     uint16_t port_h3    = base_port + 3;
 
-    server.listen(port_plain);
+    server.listen(port_plain, Protocol::H1 | Protocol::H2c);
 
     bool has_certs = std::filesystem::exists(cert_file) && std::filesystem::exists(key_file);
     if (has_certs) {
         server.enable_tls(cert_file, key_file);
-        server.enable_http3(true);
-        server.listen_tls(port_tls);
-        server.listen_tls(port_h2);
-        server.listen_tls(port_h3);
+        server.listen(port_tls, Protocol::H1Tls);
+        server.listen(port_h2, Protocol::H2);
+        server.listen(port_h3, Protocol::H3);
     }
 
     std::cout << "===================================================================\n";

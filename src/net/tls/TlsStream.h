@@ -3,6 +3,7 @@
 #include "core/EventLoop.h"
 #include "core/OsSocket.h"
 #include "core/Task.h"
+#include "net/tls/TlsContext.h"
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <memory>
@@ -67,6 +68,9 @@ public:
 
     /** Whether kernel TLS TX may be enabled after the handshake (off by default). */
     void allow_ktls(bool allow) noexcept { ktls_allowed_ = allow; }
+
+    /** Overrides the server ALPN advertisement wire list for this TLS connection. */
+    void set_alpn_wire(const AlpnWireView* wire) noexcept;
 
     /**
      * @brief Captures server traffic secret from TLS 1.3 keylog callback for kTLS programming.

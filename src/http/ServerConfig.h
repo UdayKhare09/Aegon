@@ -77,9 +77,6 @@ struct ServerConfig {
 
     // WebSocket Configuration
     WebSocketConfig websocket{};
-
-    // Protocol Feature Toggles
-    bool enable_http3{true}; // Enabled automatically when TLS is enabled
 };
 
 } // namespace aegon::http

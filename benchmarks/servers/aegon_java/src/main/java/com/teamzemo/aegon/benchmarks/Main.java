@@ -2,6 +2,7 @@ package com.teamzemo.aegon.benchmarks;
 
 import com.alibaba.fastjson2.JSON;
 import com.teamzemo.aegon.AegonServer;
+import com.teamzemo.aegon.Protocol;
 import com.teamzemo.aegon.ServerConfig;
 import com.teamzemo.aegon.http.Context;
 import com.teamzemo.aegon.http.Router;
@@ -129,7 +130,6 @@ public final class Main {
                 .ringEntries(8192)
                 .bufferPoolEntries(16384)
                 .bufferSize(4096)
-                .enableHttp3(true)
                 .tcpNoDelay(true)
                 .tcpKeepAlive(true)
                 .build();
@@ -245,14 +245,14 @@ public final class Main {
         int portH2    = basePort + 2;
         int portH3    = basePort + 3;
 
-        server.listen(portPlain);
+        server.listen(portPlain, Protocol.H1, Protocol.H2C);
 
         boolean hasCerts = Files.exists(Path.of(certFile)) && Files.exists(Path.of(keyFile));
         if (hasCerts) {
             server.enableTls(certFile, keyFile);
-            server.listenTls(portTls);
-            server.listenTls(portH2);
-            server.listenTls(portH3);
+            server.listen(portTls, Protocol.H1_TLS);
+            server.listen(portH2, Protocol.H2);
+            server.listen(portH3, Protocol.H3);
         }
 
         System.out.println("===================================================================");

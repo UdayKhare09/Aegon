@@ -183,10 +183,10 @@ void test_server_move_and_reconfiguration() {
     auto client = std::make_shared<SqlDatabaseClient>(*pool);
 
     Server server;
-    server.provide(client).listen(9090).enable_http3(false);
+    server.provide(client).listen(9090, Protocol::H1);
 
     TEST_CHECK(server.port() == 9090);
-    TEST_CHECK(!server.is_http3_enabled());
+    TEST_CHECK(server.listeners().size() == 1 && server.listeners()[0].protocols == Protocol::H1);
     TEST_CHECK(server.services().has<SqlDatabaseClient>());
 
     // Move constructor

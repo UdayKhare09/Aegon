@@ -12,8 +12,10 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -90,7 +92,7 @@ public final class AegonServer implements AutoCloseable {
         }
     }
 
-    private record Listener(int port, String host, boolean isTls) {}
+    private record Listener(int port, String host, EnumSet<Protocol> protocols, String altSvc) {}
 
     public AegonServer() {
         this(Router.create(), ServerConfig.defaults());
@@ -155,50 +157,55 @@ public final class AegonServer implements AutoCloseable {
     }
 
     /**
-     * Binds a plaintext HTTP listener on the specified port on "0.0.0.0".
-     *
-     * @param port TCP port (1..65535)
-     * @return {@code this} server builder
+     * Binds a plaintext listener (H1 | H2C) on the specified port on "0.0.0.0".
      */
     public AegonServer listen(int port) {
-        return listen(port, "0.0.0.0");
+        return listen(port, "0.0.0.0", Protocol.H1, Protocol.H2C);
     }
 
     /**
-     * Binds a plaintext HTTP listener on the specified port and host address.
-     *
-     * @param port TCP port (1..65535)
-     * @param host bind address (e.g. "0.0.0.0" or "127.0.0.1")
-     * @return {@code this} server builder
+     * Binds a plaintext listener (H1 | H2C) on the specified port and host address.
      */
     public AegonServer listen(int port, String host) {
-        validatePort(port);
-        checkNotRunning();
-        listeners.add(new Listener(port, host, false));
-        return this;
+        return listen(port, host, Protocol.H1, Protocol.H2C);
     }
 
     /**
-     * Binds an encrypted TLS / HTTP/2 / HTTP/3 listener on the specified port on "0.0.0.0".
-     *
-     * @param port TCP/UDP port (1..65535)
-     * @return {@code this} server builder
+     * Binds a listener with explicit wire protocols on "0.0.0.0".
      */
-    public AegonServer listenTls(int port) {
-        return listenTls(port, "0.0.0.0");
+    public AegonServer listen(int port, Protocol... protocols) {
+        return listen(port, "0.0.0.0", protocols);
     }
 
     /**
-     * Binds an encrypted TLS / HTTP/2 / HTTP/3 listener on the specified port and host address.
-     *
-     * @param port TCP/UDP port (1..65535)
-     * @param host bind address
-     * @return {@code this} server builder
+     * Binds a listener with explicit wire protocols on the specified host.
      */
-    public AegonServer listenTls(int port, String host) {
+    public AegonServer listen(int port, String host, Protocol... protocols) {
+        Objects.requireNonNull(protocols, "protocols cannot be null");
+        EnumSet<Protocol> set = EnumSet.noneOf(Protocol.class);
+        for (Protocol p : protocols) {
+            if (p != null) set.add(p);
+        }
+        return listen(port, host, set, null);
+    }
+
+    /**
+     * Binds a listener with explicit wire protocols and optional Alt-Svc override
+     * ({@code null} = auto-derived from protocols, {@code ""} = suppressed).
+     */
+    public AegonServer listen(int port, String host, Set<Protocol> protocols, String altSvc) {
         validatePort(port);
         checkNotRunning();
-        listeners.add(new Listener(port, host, true));
+        Objects.requireNonNull(protocols, "protocols cannot be null");
+        if (protocols.isEmpty()) {
+            throw new IllegalArgumentException("Listener must enable at least one protocol");
+        }
+        boolean hasPlainTcp = protocols.contains(Protocol.H1) || protocols.contains(Protocol.H2C);
+        boolean hasTlsTcp = protocols.contains(Protocol.H1_TLS) || protocols.contains(Protocol.H2);
+        if (hasPlainTcp && hasTlsTcp) {
+            throw new IllegalArgumentException("Cannot mix plaintext TCP (H1/H2C) and TLS TCP (H1_TLS/H2) on one port");
+        }
+        listeners.add(new Listener(port, host, EnumSet.copyOf(protocols), altSvc));
         return this;
     }
 
@@ -415,20 +422,17 @@ public final class AegonServer implements AutoCloseable {
                 FfiSupport.checkErr(err);
             }
 
-            // Register listeners (default to 8080 if none registered)
             if (listeners.isEmpty()) {
-                listeners.add(new Listener(8080, "0.0.0.0", false));
+                throw new IllegalStateException("No listeners configured");
             }
 
             for (Listener l : listeners) {
                 MemorySegment hostSeg = l.host != null ? serverArena.allocateFrom(l.host) : MemorySegment.NULL;
-                if (l.isTls) {
-                    int err = (int) ServerFfi.MH_aegon_server_listen_tls.invokeExact(serverPtr, (short) l.port, hostSeg);
-                    FfiSupport.checkErr(err);
-                } else {
-                    int err = (int) ServerFfi.MH_aegon_server_listen.invokeExact(serverPtr, (short) l.port, hostSeg);
-                    FfiSupport.checkErr(err);
-                }
+                MemorySegment altSeg = l.altSvc != null ? serverArena.allocateFrom(l.altSvc) : MemorySegment.NULL;
+                byte protoMask = Protocol.toMask(l.protocols);
+                int err = (int) ServerFfi.MH_aegon_server_listen_protocols.invokeExact(
+                        serverPtr, (short) l.port, hostSeg, protoMask, altSeg);
+                FfiSupport.checkErr(err);
             }
         } catch (Throwable t) {
             throw new RuntimeException("Failed to initialize AegonServer: " + t.getMessage(), t);

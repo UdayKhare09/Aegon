@@ -103,10 +103,22 @@ bool Http1Connection::evaluate_keep_alive(const Request& req, Response& res) {
     return keep_alive;
 }
 
-std::string Http1Connection::build_alt_svc_header(uint16_t port, bool http3_enabled) {
-    return http3_enabled
-        ? ("h3=\":" + std::to_string(port) + "\"; ma=86400, h2=\":" + std::to_string(port) + "\"; ma=86400")
-        : ("h2=\":" + std::to_string(port) + "\"; ma=86400");
+std::string Http1Connection::build_alt_svc_header(uint16_t port, Protocol protocols, bool for_h2) {
+    const bool has_h3 = has_protocol(protocols, Protocol::H3);
+    const bool has_h2 = has_protocol(protocols, Protocol::H2);
+    if (for_h2) {
+        return has_h3 ? ("h3=\":" + std::to_string(port) + "\"; ma=86400") : "";
+    }
+    if (has_h3 && has_h2) {
+        return "h3=\":" + std::to_string(port) + "\"; ma=86400, h2=\":" + std::to_string(port) + "\"; ma=86400";
+    }
+    if (has_h3) {
+        return "h3=\":" + std::to_string(port) + "\"; ma=86400";
+    }
+    if (has_h2) {
+        return "h2=\":" + std::to_string(port) + "\"; ma=86400";
+    }
+    return "";
 }
 
 std::optional<Response> Http1Connection::validate_websocket_upgrade(const Request& req) {
@@ -225,7 +237,9 @@ core::Task<bool> Http1Connection::flush_batch() {
 }
 
 core::Task<void> Http1Connection::run(H2DirectCallback on_h2_direct,
-                                      H2UpgradeCallback on_h2_upgrade) {
+                                      H2UpgradeCallback on_h2_upgrade,
+                                      bool allow_h2c,
+                                      std::string_view alt_svc_hdr) {
     bool first_packet = true;
     // Armed once; the kernel keeps receiving into provided buffers between requests.
     auto stream = loop_->engine().recv_multishot_stream(client_fd_, loop_->buffer_pool().bgid());
@@ -278,14 +292,12 @@ core::Task<void> Http1Connection::run(H2DirectCallback on_h2_direct,
             std::string_view unparsed = data.substr(off);
             if (first_packet) {
                 first_packet = false;
-                if (unparsed.starts_with(v2::CLIENT_PREFACE)) {
+                if (allow_h2c && on_h2_direct && unparsed.starts_with(v2::CLIENT_PREFACE)) {
                     std::string preface(unparsed);
                     release_buffer();
                     req_accum_.clear();
                     (void)co_await flush_batch();
-                    if (on_h2_direct) {
-                        co_await on_h2_direct(client_fd_, std::move(preface), std::move(stream));
-                    }
+                    co_await on_h2_direct(client_fd_, std::move(preface), std::move(stream));
                     co_return;
                 }
             }
@@ -309,7 +321,7 @@ core::Task<void> Http1Connection::run(H2DirectCallback on_h2_direct,
             }
 
             // RFC 9113 §3.2 HTTP/1.1 to HTTP/2 Cleartext Upgrade
-            if (req_.is_upgrade_h2c()) {
+            if (allow_h2c && on_h2_upgrade && req_.is_upgrade_h2c()) {
                 // req_ is handed to the HTTP/2 side: it must view req_accum_ (a member that
                 // outlives the upgrade), not the provided buffer.
                 detach_from_buffer();
@@ -317,10 +329,8 @@ core::Task<void> Http1Connection::run(H2DirectCallback on_h2_direct,
                 if (!co_await flush_batch()) break;
                 std::string trailing(data.substr(off + bytes_consumed));
                 std::string h2_settings = std::string(req_.headers().get("HTTP2-Settings").value_or(""));
-                if (on_h2_upgrade) {
-                    co_await on_h2_upgrade(client_fd_, std::move(req_), std::move(h2_settings), std::move(trailing),
-                                           std::move(stream));
-                }
+                co_await on_h2_upgrade(client_fd_, std::move(req_), std::move(h2_settings), std::move(trailing),
+                                       std::move(stream));
                 co_return;
             }
 
@@ -401,6 +411,10 @@ core::Task<void> Http1Connection::run(H2DirectCallback on_h2_direct,
             }
 
             keep_alive = evaluate_keep_alive(req_, res_);
+
+            if (!alt_svc_hdr.empty() && !res_.headers().contains("alt-svc")) {
+                res_.header("Alt-Svc", alt_svc_hdr);
+            }
 
             if (res_.has_file()) {
                 // Streaming the file suspends: stop referencing the provided buffer first.

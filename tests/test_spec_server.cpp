@@ -69,10 +69,9 @@ int main(int argc, char* argv[]) {
     if (argc > 2) tls_port = static_cast<uint16_t>(std::atoi(argv[2]));
 
     Server server(std::move(router));
-    server.listen(h2c_port, "127.0.0.1", false)
-          .enable_tls()
-          .listen(tls_port, "127.0.0.1", true)
-          .enable_http3(true);
+    server.enable_tls()
+          .listen(h2c_port, "127.0.0.1", Protocol::H2c)
+          .listen(tls_port, "127.0.0.1", Protocol::H1Tls | Protocol::H2 | Protocol::H3);
 
     std::cout << "Spec server listening on:" << std::endl;
     std::cout << "  - h2c (plaintext): http://127.0.0.1:" << h2c_port << std::endl;

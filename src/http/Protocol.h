@@ -18,6 +18,42 @@ enum class HttpVersion : uint8_t {
     Http3
 };
 
+/**
+ * @brief Per-listener wire protocol bitmask. Every protocol can be enabled independently.
+ */
+enum class Protocol : uint8_t {
+    None  = 0,
+    H1    = 1 << 0, // Plaintext HTTP/1.1 (+ WebSocket)
+    H1Tls = 1 << 1, // HTTP/1.1 over TLS (ALPN: "http/1.1")
+    H2c   = 1 << 2, // Cleartext HTTP/2 (strict prior-knowledge alone; Upgrade: h2c + auto-detect with H1)
+    H2    = 1 << 3, // HTTP/2 over TLS (ALPN: "h2")
+    H3    = 1 << 4, // HTTP/3 over QUIC (UDP)
+};
+
+constexpr Protocol operator|(Protocol a, Protocol b) noexcept {
+    return static_cast<Protocol>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
+}
+
+constexpr Protocol operator&(Protocol a, Protocol b) noexcept {
+    return static_cast<Protocol>(static_cast<uint8_t>(a) & static_cast<uint8_t>(b));
+}
+
+constexpr Protocol operator~(Protocol a) noexcept {
+    return static_cast<Protocol>(~static_cast<uint8_t>(a));
+}
+
+constexpr Protocol& operator|=(Protocol& a, Protocol b) noexcept {
+    return a = (a | b);
+}
+
+constexpr Protocol& operator&=(Protocol& a, Protocol b) noexcept {
+    return a = (a & b);
+}
+
+[[nodiscard]] constexpr bool has_protocol(Protocol mask, Protocol flag) noexcept {
+    return (static_cast<uint8_t>(mask) & static_cast<uint8_t>(flag)) != 0;
+}
+
 constexpr std::string_view to_string(HttpVersion v) noexcept {
     switch (v) {
         case HttpVersion::Http1_0: return "HTTP/1.0";

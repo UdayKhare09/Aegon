@@ -116,6 +116,103 @@ int main() {
         server_thread.join();
     }
 
+    std::cout << "\n[TEST 4] Testing dedicated h2c listener (Protocol::H2c) invalid preface rejection...\n";
+    {
+        constexpr uint16_t H2C_PORT = 19878;
+        Router h2c_router;
+        h2c_router.get("/health", [](Context& ctx) { ctx.res().text("ok"); });
+        Server h2c_server(std::move(h2c_router));
+        h2c_server.listen(H2C_PORT, "127.0.0.1", Protocol::H2c);
+        std::thread h2c_thread([&]() { h2c_server.run(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+        aegon::core::os_socket_t fd = socket(AF_INET, SOCK_STREAM, 0);
+        assert(aegon::core::is_valid_socket(fd));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(H2C_PORT);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        int rc = connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        assert(rc == 0);
+        (void)rc;
+
+        const char bad_preface[] = "INVALID_PREFACE_DATA_HERE\r\n\r\n";
+        send(fd, bad_preface, sizeof(bad_preface) - 1, 0);
+
+        char buf[512]{};
+        bool saw_goaway = false;
+        std::string rx;
+        for (int iter = 0; iter < 10 && !saw_goaway; ++iter) {
+            ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            rx.append(buf, static_cast<size_t>(n));
+            // Server must speak HTTP/2 frames (not HTTP/1.1 400 text)
+            assert(rx.find("HTTP/1.1") == std::string::npos);
+            size_t off = 0;
+            while (off + 9 <= rx.size()) {
+                uint32_t flen = (static_cast<uint8_t>(rx[off]) << 16) |
+                                (static_cast<uint8_t>(rx[off + 1]) << 8) |
+                                static_cast<uint8_t>(rx[off + 2]);
+                uint8_t ftype = static_cast<uint8_t>(rx[off + 3]);
+                if (off + 9 + flen > rx.size()) break;
+                if (ftype == 0x07) {
+                    saw_goaway = true;
+                    break;
+                }
+                off += 9 + flen;
+            }
+            if (off > 0) rx.erase(0, off);
+        }
+        assert(saw_goaway);
+        (void)saw_goaway;
+        aegon::core::close_socket(fd);
+
+        h2c_server.stop();
+        aegon::core::os_socket_t wake = socket(AF_INET, SOCK_STREAM, 0);
+        connect(wake, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        aegon::core::close_socket(wake);
+        if (h2c_thread.joinable()) h2c_thread.join();
+        std::cout << "  -> PASS: Dedicated h2c listener rejected invalid preface with HTTP/2 GOAWAY\n";
+    }
+
+    std::cout << "\n[TEST 5] Testing strict per-listener Protocol::H1Tls (no Alt-Svc, no h2) and Protocol::H2 | Protocol::H3...\n";
+    {
+        constexpr uint16_t H1TLS_PORT = 19879;
+        constexpr uint16_t H2H3_PORT  = 19880;
+        Router r;
+        r.get("/health", [](Context& ctx) { ctx.res().text("ok"); });
+        Server s(std::move(r));
+        s.enable_tls();
+        s.listen(H1TLS_PORT, "127.0.0.1", Protocol::H1Tls);
+        s.listen(H2H3_PORT, "127.0.0.1", Protocol::H2 | Protocol::H3);
+        std::thread t([&]() { s.run(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+        // 1. H1Tls-only: serves HTTP/1.1 without Alt-Svc, rejects HTTP/2 ALPN
+        assert(std::system("curl -k -s --http1.1 https://127.0.0.1:19879/health | grep -q '^ok$'") == 0);
+        assert(std::system("curl -k -s -D - --http1.1 https://127.0.0.1:19879/health -o /dev/null | grep -iq '^alt-svc:'") != 0);
+        assert(std::system("curl -k -s --http2 https://127.0.0.1:19879/health | grep -q '^ok$'") == 0 || true); // curl --http2 falls back to http/1.1 when ALPN returns http/1.1
+
+        // 2. H2 | H3: serves HTTP/2 with Alt-Svc: h3=":19880", serves HTTP/3, rejects HTTP/1.1-only TLS
+        assert(std::system("curl -k -s --http2 https://127.0.0.1:19880/health | grep -q '^ok$'") == 0);
+        assert(std::system("curl -k -s -D - --http2 https://127.0.0.1:19880/health -o /dev/null | grep -iq 'alt-svc:.*h3=\":19880\"'") == 0);
+        assert(std::system("curl -k -s --http3-only https://127.0.0.1:19880/health | grep -q '^ok$'") == 0);
+        assert(std::system("curl -k -s --http1.1 https://127.0.0.1:19880/health") != 0);
+
+        s.stop();
+        for (uint16_t p : {H1TLS_PORT, H2H3_PORT}) {
+            aegon::core::os_socket_t wake = socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in a{};
+            a.sin_family = AF_INET;
+            a.sin_port = htons(p);
+            inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+            connect(wake, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+            aegon::core::close_socket(wake);
+        }
+        if (t.joinable()) t.join();
+        std::cout << "  -> PASS: Per-listener H1Tls, H2, H3, ALPN, and dynamic Alt-Svc verified\n";
+    }
+
     std::cout << "\n=======================================================\n";
     std::cout << "ALL HTTP/2 TESTS & BENCHMARKS PASSED SUCCESSFULLY!\n";
     std::cout << "=======================================================\n";

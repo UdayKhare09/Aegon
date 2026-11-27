@@ -147,10 +147,9 @@ int main() {
     // Port 19881: Plaintext (HTTP/1.1 and HTTP/2 cleartext h2c)
     // Port 19882: TLS + HTTP/3 (HTTPS with ALPN h2/http1.1, plus UDP QUIC HTTP/3)
     Server server(std::move(router));
-    server.listen(H1_H2C_PORT, "127.0.0.1", false)
-          .listen_tls(TLS_H3_PORT, "127.0.0.1")
-          .enable_tls()
-          .enable_http3();
+    server.enable_tls()
+          .listen(H1_H2C_PORT, "127.0.0.1", Protocol::H1 | Protocol::H2c)
+          .listen(TLS_H3_PORT, "127.0.0.1", Protocol::H1Tls | Protocol::H2 | Protocol::H3);
 
     std::thread server_thread([&]() {
         server.run();

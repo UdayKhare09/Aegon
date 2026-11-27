@@ -25,6 +25,53 @@ namespace aegon::http {
 namespace {
 inline thread_local std::vector<std::unique_ptr<v1::Http1Connection>> tls_http1_pool;
 constexpr size_t MAX_HTTP1_POOL_CAPACITY = 1024;
+
+constexpr unsigned char ALPN_WIRE_H2_H1[] = "\x02h2\x08http/1.1";
+constexpr unsigned char ALPN_WIRE_H2[]    = "\x02h2";
+constexpr unsigned char ALPN_WIRE_H1[]    = "\x08http/1.1";
+
+constexpr net::tls::AlpnWireView ALPN_VIEW_H2_H1{ALPN_WIRE_H2_H1, sizeof(ALPN_WIRE_H2_H1) - 1};
+constexpr net::tls::AlpnWireView ALPN_VIEW_H2{ALPN_WIRE_H2, sizeof(ALPN_WIRE_H2) - 1};
+constexpr net::tls::AlpnWireView ALPN_VIEW_H1{ALPN_WIRE_H1, sizeof(ALPN_WIRE_H1) - 1};
+
+const net::tls::AlpnWireView* alpn_for_protocols(Protocol p) noexcept {
+    const bool h1 = has_protocol(p, Protocol::H1Tls);
+    const bool h2 = has_protocol(p, Protocol::H2);
+    if (h1 && h2) return &ALPN_VIEW_H2_H1;
+    if (h2) return &ALPN_VIEW_H2;
+    return &ALPN_VIEW_H1;
+}
+
+std::string format_protocols(Protocol p) {
+    std::string out;
+    auto add = [&](Protocol flag, std::string_view name) {
+        if (has_protocol(p, flag)) {
+            if (!out.empty()) out.push_back('|');
+            out.append(name);
+        }
+    };
+    add(Protocol::H1, "h1");
+    add(Protocol::H1Tls, "h1tls");
+    add(Protocol::H2c, "h2c");
+    add(Protocol::H2, "h2");
+    add(Protocol::H3, "h3");
+    return out.empty() ? "none" : out;
+}
+
+void validate_listeners_for_run(const std::vector<Server::ListenerConfig>& listeners,
+                                bool tls_enabled, const void* tls_ctx) {
+    if (listeners.empty()) {
+        throw std::runtime_error("Server configuration error: no listeners configured");
+    }
+    for (const auto& l : listeners) {
+        if (has_protocol(l.protocols, Protocol::H1Tls | Protocol::H2 | Protocol::H3) &&
+            (!tls_enabled || !tls_ctx)) {
+            throw std::runtime_error(
+                "Server TLS configuration error: TLS/QUIC listener on port " +
+                std::to_string(l.port) + " requires enable_tls()");
+        }
+    }
+}
 }
 
 Server::Server() = default;
@@ -64,6 +111,25 @@ Server& Server::operator=(Server&& other) noexcept {
         tls_enabled_ = other.tls_enabled_;
         tls_ctx_ = std::move(other.tls_ctx_);
     }
+    return *this;
+}
+
+Server& Server::listen(ListenerConfig cfg) {
+    if (cfg.port == 0) {
+        throw std::runtime_error("Server configuration error: port must be greater than 0 (1-65535)");
+    }
+    if (cfg.protocols == Protocol::None) {
+        throw std::runtime_error("Server configuration error: listener must enable at least one protocol");
+    }
+    const bool has_plain_tcp = has_protocol(cfg.protocols, Protocol::H1 | Protocol::H2c);
+    const bool has_tls_tcp   = has_protocol(cfg.protocols, Protocol::H1Tls | Protocol::H2);
+    if (has_plain_tcp && has_tls_tcp) {
+        throw std::runtime_error(
+            "Server configuration error: cannot mix plaintext TCP (H1/H2c) and TLS TCP (H1Tls/H2) on the same port");
+    }
+    port_ = cfg.port;
+    host_ = cfg.host;
+    listeners_.push_back(std::move(cfg));
     return *this;
 }
 
@@ -175,9 +241,11 @@ core::Task<void> Server::handle_http2_upgrade(core::EventLoop& loop, core::os_so
     co_await run_h2_loop(loop, client_fd, h2, std::move(initial_data), std::move(existing_stream));
 }
 
-core::Task<void> Server::handle_tls_connection(core::EventLoop& loop, core::os_socket_t client_fd, uint16_t port) {
+core::Task<void> Server::handle_tls_connection(core::EventLoop& loop, core::os_socket_t client_fd,
+                                           Protocol protocols, std::string_view h1_alt_svc, std::string_view h2_alt_svc) {
     net::tls::TlsStream tls_stream(loop, client_fd, tls_ctx_->native_handle());
     tls_stream.allow_ktls(config_.ktls);
+    tls_stream.set_alpn_wire(alpn_for_protocols(protocols));
     bool ok = co_await tls_stream.handshake();
     if (!ok) {
         (void)(co_await loop.engine().close(client_fd));
@@ -185,9 +253,14 @@ core::Task<void> Server::handle_tls_connection(core::EventLoop& loop, core::os_s
     }
 
     std::string_view alpn = tls_stream.alpn();
+    const bool allow_h1 = has_protocol(protocols, Protocol::H1Tls);
+    const bool allow_h2 = has_protocol(protocols, Protocol::H2);
 
     if (alpn == "h2") {
-        // HTTP/2 over TLS (ALPN negotiated "h2")
+        if (!allow_h2) {
+            (void)(co_await loop.engine().close(client_fd));
+            co_return;
+        }
         v2::OutputSender sender = [&](std::span<const uint8_t> data) -> core::Task<int> {
             co_return co_await tls_stream.write_plaintext(data.data(), data.size());
         };
@@ -198,8 +271,8 @@ core::Task<void> Server::handle_tls_connection(core::EventLoop& loop, core::os_s
             .pending = [&] { return tls_stream.has_pending_output(); },
             .drain = [&]() -> core::Task<bool> { co_return co_await tls_stream.drain(); },
         });
-        if (config_.enable_http3) {
-            h2.set_alt_svc("h3=\":" + std::to_string(port) + "\"; ma=86400");
+        if (!h2_alt_svc.empty()) {
+            h2.set_alt_svc(std::string(h2_alt_svc));
         }
         ok = co_await h2.init();
         if (!ok) {
@@ -215,9 +288,12 @@ core::Task<void> Server::handle_tls_connection(core::EventLoop& loop, core::os_s
             ok = co_await h2.feed_data(read_buf, static_cast<size_t>(n));
             if (!ok) break;
         }
-    } else {
-        // HTTP/1.1 over TLS (ALPN "http/1.1" or fallback)
-        const std::string alt_svc_hdr = v1::Http1Connection::build_alt_svc_header(port, config_.enable_http3);
+    } else if (alpn == "http/1.1" || alpn.empty()) {
+        if (!allow_h1) {
+            // Listener requires HTTP/2 (ALPN "h2") with no HTTP/1.1 fallback.
+            (void)(co_await loop.engine().close(client_fd));
+            co_return;
+        }
         std::unique_ptr<v1::Http1Connection> h1;
         if (!tls_http1_pool.empty()) {
             h1 = std::move(tls_http1_pool.back());
@@ -226,7 +302,7 @@ core::Task<void> Server::handle_tls_connection(core::EventLoop& loop, core::os_s
         } else {
             h1 = std::make_unique<v1::Http1Connection>(loop, client_fd, router_, services_.get(), config_);
         }
-        co_await h1->run_tls(tls_stream, alt_svc_hdr);
+        co_await h1->run_tls(tls_stream, h1_alt_svc);
         h1->cleanup();
         if (tls_http1_pool.size() < MAX_HTTP1_POOL_CAPACITY) {
             tls_http1_pool.push_back(std::move(h1));
@@ -237,7 +313,8 @@ core::Task<void> Server::handle_tls_connection(core::EventLoop& loop, core::os_s
     (void)(co_await loop.engine().close(client_fd));
 }
 
-core::Task<void> Server::handle_connection(core::EventLoop& loop, core::os_socket_t client_fd) {
+core::Task<void> Server::handle_connection(core::EventLoop& loop, core::os_socket_t client_fd,
+                                           bool allow_h2c, std::string_view alt_svc_hdr) {
     std::unique_ptr<v1::Http1Connection> h1;
     if (!tls_http1_pool.empty()) {
         h1 = std::move(tls_http1_pool.back());
@@ -247,16 +324,22 @@ core::Task<void> Server::handle_connection(core::EventLoop& loop, core::os_socke
         h1 = std::make_unique<v1::Http1Connection>(loop, client_fd, router_, services_.get(), config_);
     }
 
-    co_await h1->run(
-        [this, &loop](core::os_socket_t fd, std::string preface_data, core::MultishotRecvStream stream) -> core::Task<void> {
-            co_await handle_http2_connection(loop, fd, std::move(preface_data), std::move(stream));
-        },
-        [this, &loop](core::os_socket_t fd, Request req, std::string settings, std::string trailing,
-                      core::MultishotRecvStream stream) -> core::Task<void> {
-            co_await handle_http2_upgrade(loop, fd, std::move(req), std::move(settings), std::move(trailing),
-                                          std::move(stream));
-        }
-    );
+    if (allow_h2c) {
+        co_await h1->run(
+            [this, &loop](core::os_socket_t fd, std::string preface_data, core::MultishotRecvStream stream) -> core::Task<void> {
+                co_await handle_http2_connection(loop, fd, std::move(preface_data), std::move(stream));
+            },
+            [this, &loop](core::os_socket_t fd, Request req, std::string settings, std::string trailing,
+                          core::MultishotRecvStream stream) -> core::Task<void> {
+                co_await handle_http2_upgrade(loop, fd, std::move(req), std::move(settings), std::move(trailing),
+                                              std::move(stream));
+            },
+            true,
+            alt_svc_hdr
+        );
+    } else {
+        co_await h1->run(nullptr, nullptr, false, alt_svc_hdr);
+    }
 
     h1->cleanup();
     if (tls_http1_pool.size() < MAX_HTTP1_POOL_CAPACITY) {
@@ -265,7 +348,11 @@ core::Task<void> Server::handle_connection(core::EventLoop& loop, core::os_socke
 }
 
 
-core::Task<void> Server::accept_loop(core::EventLoop& loop, core::os_socket_t listen_fd, uint16_t port, bool is_tls) {
+core::Task<void> Server::accept_loop(core::EventLoop& loop, core::os_socket_t listen_fd,
+                                     Protocol protocols, std::string h1_alt_svc, std::string h2_alt_svc) {
+    const bool is_tls_tcp = has_protocol(protocols, Protocol::H1Tls | Protocol::H2);
+    const bool allow_h1   = has_protocol(protocols, Protocol::H1);
+    const bool allow_h2c  = has_protocol(protocols, Protocol::H2c);
     while (running_) {
         auto stream = loop.engine().accept_multishot(listen_fd);
         while (running_) {
@@ -277,23 +364,18 @@ core::Task<void> Server::accept_loop(core::EventLoop& loop, core::os_socket_t li
                 break;
             }
             if (accept_res.fd == core::INVALID_OS_SOCKET || accept_res.fd < 0) {
-                // Multishot accept stream ended (e.g. transient ECONNABORTED): re-arm it.
-                // Out of fds or memory, re-arming at once would only spin on the same
-                // error, so give the process a moment to close some first.
                 const int err = -accept_res.fd;
                 if (err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM) {
                     (void)(co_await loop.engine().timeout(1'000'000ULL));
                 }
                 break;
             }
-            // TCP_NODELAY and keepalive (with its idle/interval/count) are set on the
-            // listening socket in create_listen_socket(); Linux copies them into every
-            // accepted socket, so there is no setsockopt per connection here
-            // (tests/test_net.cpp: test_accepted_socket_inherits_listener_options).
-            if (is_tls && tls_ctx_) {
-                loop.spawn(handle_tls_connection(loop, accept_res.fd, port));
+            if (is_tls_tcp) {
+                loop.spawn(handle_tls_connection(loop, accept_res.fd, protocols, h1_alt_svc, h2_alt_svc));
+            } else if (allow_h1) {
+                loop.spawn(handle_connection(loop, accept_res.fd, allow_h2c, h1_alt_svc));
             } else {
-                loop.spawn(handle_connection(loop, accept_res.fd));
+                loop.spawn(handle_http2_connection(loop, accept_res.fd, ""));
             }
         }
     }
@@ -304,13 +386,23 @@ void Server::run_event_loop(const std::vector<ListenerConfig>& active_listeners,
                             bool spawn_background) {
     struct ActiveListener {
         core::os_socket_t fd;
-        uint16_t port;
-        bool is_tls;
+        Protocol protocols;
+        std::string h1_alt_svc;
+        std::string h2_alt_svc;
     };
     std::vector<ActiveListener> thread_listeners;
     for (const auto& l : active_listeners) {
+        if (!has_protocol(l.protocols, Protocol::H1 | Protocol::H1Tls | Protocol::H2c | Protocol::H2)) {
+            continue; // UDP/QUIC-only (Protocol::H3) listener: no TCP socket
+        }
         core::os_socket_t fd = create_listen_socket(l.port, l.host);
-        thread_listeners.push_back({fd, l.port, l.tls});
+        std::string h1_alt = l.alt_svc.has_value()
+            ? *l.alt_svc
+            : v1::Http1Connection::build_alt_svc_header(l.port, l.protocols, /*for_h2=*/false);
+        std::string h2_alt = l.alt_svc.has_value()
+            ? *l.alt_svc
+            : v1::Http1Connection::build_alt_svc_header(l.port, l.protocols, /*for_h2=*/true);
+        thread_listeners.push_back({fd, l.protocols, std::move(h1_alt), std::move(h2_alt)});
     }
 
     core::EngineConfig engine_cfg;
@@ -336,8 +428,8 @@ void Server::run_event_loop(const std::vector<ListenerConfig>& active_listeners,
         }
     } loop_guard{*this, &loop};
 
-    for (const auto& al : thread_listeners) {
-        loop.spawn(accept_loop(loop, al.fd, al.port, al.is_tls));
+    for (auto& al : thread_listeners) {
+        loop.spawn(accept_loop(loop, al.fd, al.protocols, std::move(al.h1_alt_svc), std::move(al.h2_alt_svc)));
     }
 
     if (spawn_background) {
@@ -347,9 +439,9 @@ void Server::run_event_loop(const std::vector<ListenerConfig>& active_listeners,
     }
 
     std::vector<std::unique_ptr<v3::Http3Server>> local_h3_servers;
-    if (tls_enabled_ && config_.enable_http3 && tls_ctx_) {
+    if (tls_enabled_ && tls_ctx_) {
         for (const auto& l : active_listeners) {
-            if (l.tls) {
+            if (has_protocol(l.protocols, Protocol::H3)) {
                 auto h3 = std::make_unique<v3::Http3Server>(loop, l.port, router_, tls_ctx_->native_handle(), services_.get(), config_);
                 if (h3->start()) {
                     loop.spawn(h3->run_receive_loop());
@@ -376,6 +468,7 @@ void Server::run() {
 #if defined(SIGPIPE)
     ::signal(SIGPIPE, SIG_IGN);
 #endif
+    validate_listeners_for_run(listeners_, tls_enabled_, tls_ctx_.get());
     running_ = true;
 
     // 1. Freeze service registry for zero-lock hot-path lookups during request handling
@@ -388,22 +481,16 @@ void Server::run() {
         init_loop.run();
     }
 
-    std::vector<ListenerConfig> active_listeners = listeners_;
-    if (active_listeners.empty()) {
-        active_listeners.push_back(ListenerConfig{port_, host_, tls_enabled_});
-    } else if (active_listeners.size() == 1 && tls_enabled_ && !active_listeners[0].tls) {
-        active_listeners[0].tls = true;
+    for (const auto& l : listeners_) {
+        log::info("Aegon listening on {}:{} [protocols={}, workers=1]",
+                  l.host, l.port, format_protocols(l.protocols));
     }
 
-    for (const auto& l : active_listeners) {
-        log::info("Aegon HTTP{} listening on {}:{} [workers=1]",
-                  l.tls ? "S" : "", l.host, l.port);
-    }
-
-    run_event_loop(active_listeners, std::nullopt, true);
+    run_event_loop(listeners_, std::nullopt, true);
 }
 
 void Server::run(size_t threads) {
+    validate_listeners_for_run(listeners_, tls_enabled_, tls_ctx_.get());
     running_ = true;
 
     // 1. Freeze service registry for zero-lock hot-path lookups across all worker threads
@@ -416,22 +503,15 @@ void Server::run(size_t threads) {
         init_loop.run();
     }
 
-    std::vector<ListenerConfig> active_listeners = listeners_;
-    if (active_listeners.empty()) {
-        active_listeners.push_back(ListenerConfig{port_, host_, tls_enabled_});
-    } else if (active_listeners.size() == 1 && tls_enabled_ && !active_listeners[0].tls) {
-        active_listeners[0].tls = true;
-    }
-
-    for (const auto& l : active_listeners) {
-        log::info("Aegon HTTP{} listening on {}:{} [workers={}]",
-                  l.tls ? "S" : "", l.host, l.port, threads);
+    for (const auto& l : listeners_) {
+        log::info("Aegon listening on {}:{} [protocols={}, workers={}]",
+                  l.host, l.port, format_protocols(l.protocols), threads);
     }
 
     workers_.clear();
 
     for (size_t i = 0; i < threads; ++i) {
-        workers_.emplace_back([this, i, active_listeners]() {
+        workers_.emplace_back([this, i]() {
             try {
                 std::optional<int> core_id;
                 cpu_set_t current_mask;
@@ -445,7 +525,7 @@ void Server::run(size_t threads) {
                     }
                 }
 
-                run_event_loop(active_listeners, core_id, i == 0);
+                run_event_loop(listeners_, core_id, i == 0);
             } catch (const std::exception& e) {
                 log::error("Worker thread {} error: {}", i, e.what());
             }
@@ -463,12 +543,11 @@ void Server::stop() {
     running_ = false;
     log::info("Aegon server stopping");
 
-    // Unblock any pending accept loops by pulsing listeners
-    std::vector<ListenerConfig> active_listeners = listeners_;
-    if (active_listeners.empty()) {
-        active_listeners.push_back(ListenerConfig{port_, host_, tls_enabled_});
-    }
-    for (const auto& l : active_listeners) {
+    // Unblock any pending accept loops by pulsing TCP listeners
+    for (const auto& l : listeners_) {
+        if (!has_protocol(l.protocols, Protocol::H1 | Protocol::H1Tls | Protocol::H2c | Protocol::H2)) {
+            continue;
+        }
         auto fd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (fd >= 0) {
             sockaddr_in a{};

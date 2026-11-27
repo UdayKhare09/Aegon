@@ -9,19 +9,28 @@
 
 namespace aegon::net::tls {
 
+int get_alpn_wire_ex_index() noexcept {
+    static int idx = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+    return idx;
+}
+
 namespace {
 
-// Default ALPN wire format: [len][proto][len][proto] -> \x02h3\x02h2\x08http/1.1
-static const unsigned char DEFAULT_SERVER_ALPN[] = "\x02h3\x02h2\x08http/1.1";
+// Default ALPN wire format: [len][proto][len][proto] -> \x02h2\x08http/1.1
+static const unsigned char DEFAULT_SERVER_ALPN[] = "\x02h2\x08http/1.1";
 static const unsigned int DEFAULT_SERVER_ALPN_LEN = sizeof(DEFAULT_SERVER_ALPN) - 1;
 
-int alpn_select_cb(SSL*, const unsigned char** out, unsigned char* outlen,
+int alpn_select_cb(SSL* ssl, const unsigned char** out, unsigned char* outlen,
                    const unsigned char* in, unsigned int inlen, void* arg) {
     auto* ctx_obj = static_cast<TlsContext*>(arg);
     const unsigned char* server_alpn = DEFAULT_SERVER_ALPN;
     unsigned int server_alpn_len = DEFAULT_SERVER_ALPN_LEN;
 
-    if (ctx_obj && !ctx_obj->alpn_wire().empty()) {
+    if (auto* per_conn = static_cast<const AlpnWireView*>(SSL_get_ex_data(ssl, get_alpn_wire_ex_index()));
+        per_conn && per_conn->data && per_conn->len > 0) {
+        server_alpn = per_conn->data;
+        server_alpn_len = per_conn->len;
+    } else if (ctx_obj && !ctx_obj->alpn_wire().empty()) {
         server_alpn = ctx_obj->alpn_wire().data();
         server_alpn_len = static_cast<unsigned int>(ctx_obj->alpn_wire().size());
     }

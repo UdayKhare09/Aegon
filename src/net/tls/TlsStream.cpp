@@ -19,6 +19,12 @@ int get_tls_stream_ex_index() noexcept {
     return idx;
 }
 
+void TlsStream::set_alpn_wire(const AlpnWireView* wire) noexcept {
+    if (ssl_) {
+        SSL_set_ex_data(ssl_, get_alpn_wire_ex_index(), const_cast<AlpnWireView*>(wire));
+    }
+}
+
 namespace {
 
 int bio_io_read(BIO* b, char* out, int len) {

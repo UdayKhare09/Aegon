@@ -65,7 +65,9 @@ public:
      * @brief Run connection loop for plaintext HTTP/1.1 on client_fd.
      */
     core::Task<void> run(H2DirectCallback on_h2_direct = nullptr,
-                         H2UpgradeCallback on_h2_upgrade = nullptr);
+                         H2UpgradeCallback on_h2_upgrade = nullptr,
+                         bool allow_h2c = true,
+                         std::string_view alt_svc_hdr = {});
 
     /**
      * @brief Run connection loop for TLS HTTP/1.1 on tls_stream.
@@ -83,9 +85,9 @@ public:
     static bool evaluate_keep_alive(const Request& req, Response& res);
 
     /**
-     * @brief Formats Alt-Svc advertisement header for progressive upgrade ladder.
+     * @brief Formats dynamic Alt-Svc header from the listener's enabled protocols.
      */
-    static std::string build_alt_svc_header(uint16_t port, bool http3_enabled);
+    static std::string build_alt_svc_header(uint16_t port, Protocol protocols, bool for_h2 = false);
 
     /**
      * @brief Validates RFC 6455 Sec-WebSocket-Version header.

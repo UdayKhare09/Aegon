@@ -242,6 +242,18 @@ void test_live_server_loopback() {
         std::cout << "  -> RFC 9112 §7.1: Unsupported Transfer-Encoding rejected with 501 Not Implemented: PASS\n";
     }
 
+    // 10b. RFC 9112 §6.3 Non-final chunked Transfer-Encoding (chunked, gzip -> 400 Bad Request)
+    {
+        std::string req =
+            "POST /echo HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Transfer-Encoding: chunked, gzip\r\n"
+            "Connection: close\r\n\r\n";
+        std::string resp = send_http_request(req);
+        assert(resp.find("400 Bad Request") != std::string::npos);
+        std::cout << "  -> RFC 9112 §6.3: Non-final chunked Transfer-Encoding rejected with 400 Bad Request: PASS\n";
+    }
+
     // 11. RFC 9113 §3.2 HTTP/1.1 to HTTP/2 Upgrade (101 Switching Protocols)
     {
         std::string req = 

@@ -24,8 +24,9 @@ public final class ServerFfi {
     public static final MethodHandle MH_aegon_server_listen = FfiSupport.downcall("aegon_server_listen",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_SHORT, ValueLayout.ADDRESS));
 
-    public static final MethodHandle MH_aegon_server_listen_tls = FfiSupport.downcall("aegon_server_listen_tls",
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_SHORT, ValueLayout.ADDRESS));
+    public static final MethodHandle MH_aegon_server_listen_protocols = FfiSupport.downcall("aegon_server_listen_protocols",
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_SHORT, ValueLayout.ADDRESS,
+                    ValueLayout.JAVA_BYTE, ValueLayout.ADDRESS));
 
     public static final MethodHandle MH_aegon_server_enable_tls = FfiSupport.downcall("aegon_server_enable_tls",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));

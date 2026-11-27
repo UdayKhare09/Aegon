@@ -247,9 +247,8 @@ void test_live_http3_server() {
     });
 
     Server server(std::move(router));
-    server.listen(port);
     server.enable_tls();
-    server.enable_http3(true);
+    server.listen(port, Protocol::H1Tls | Protocol::H2 | Protocol::H3);
 
     std::thread server_thread([&server]() {
         server.run();

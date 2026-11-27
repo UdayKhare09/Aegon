@@ -80,9 +80,8 @@ void test_http3_server_live() {
     });
 
     Server server(std::move(router));
-    server.listen(port)
-          .enable_tls()     // Generates in-memory self-signed certificate with ALPN h3/h2/http1.1
-          .enable_http3();  // Starts UDP QUIC listener on port 19443
+    server.enable_tls()
+          .listen(port, Protocol::H1Tls | Protocol::H2 | Protocol::H3);
 
     // Run server in background thread
     std::thread server_thread([&server]() {

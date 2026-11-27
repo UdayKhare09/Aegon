@@ -114,7 +114,7 @@ int main() {
 
     // Optional: Enable HTTPS / HTTP/2 / HTTP/3
     // server.enable_tls("/path/to/cert.pem", "/path/to/key.pem");
-    // server.listen_tls(8443);
+    // server.listen(8443, http::Protocol::H1Tls | http::Protocol::H2 | http::Protocol::H3);
 
     std::cout << "Starting server on http://0.0.0.0:8080\n";
 
@@ -198,6 +198,9 @@ int main(void) {
 
     aegon_server_t* server = aegon_server_create(router);
     aegon_server_listen(server, 8080, "0.0.0.0");
+    // Optional: per-listener TLS / HTTP/2 / HTTP/3
+    // aegon_server_enable_tls(server, "/path/to/cert.pem", "/path/to/key.pem");
+    // aegon_server_listen_protocols(server, 8443, "0.0.0.0", AEGON_PROTO_H1_TLS | AEGON_PROTO_H2 | AEGON_PROTO_H3, NULL);
 
     printf("C server running on http://0.0.0.0:8080\n");
     aegon_server_run(server, 4);
@@ -238,6 +241,9 @@ public class App {
 
         AegonServer server = new AegonServer(router);
         server.listen(8080, "0.0.0.0");
+        // Optional: per-listener TLS / HTTP/2 / HTTP/3
+        // server.enableTls("/path/to/cert.pem", "/path/to/key.pem");
+        // server.listen(8443, Protocol.H1_TLS, Protocol.H2, Protocol.H3);
 
         System.out.println("Java Aegon server started on port 8080");
         server.run(Runtime.getRuntime().availableProcessors());

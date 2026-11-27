@@ -205,6 +205,8 @@ private:
     std::vector<std::string> scids_;
     bool http3_streams_setup_{false};
     bool closed_{false};
+    bool client_hello_checked_{false};
+    bool client_hello_missing_tp_{false};
     uint32_t rst_count_{0};
     uint32_t rst_burst_limit_{100};
     int last_h3_error_{0};

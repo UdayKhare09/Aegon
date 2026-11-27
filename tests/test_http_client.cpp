@@ -241,7 +241,7 @@ void test_https_loopback() {
 
     Server server(std::move(router));
     server.enable_tls(); // Self-signed in-memory RSA 2048 cert
-    server.listen(PORT, "127.0.0.1");
+    server.listen(PORT, "127.0.0.1", Protocol::H1Tls | Protocol::H2);
 
     std::thread server_thread([&]() {
         server.run();
@@ -330,9 +330,8 @@ void test_http3_loopback() {
     });
 
     Server server(std::move(router));
-    server.listen(PORT, "127.0.0.1")
-          .enable_tls()
-          .enable_http3();
+    server.enable_tls()
+          .listen(PORT, "127.0.0.1", Protocol::H1Tls | Protocol::H2 | Protocol::H3);
 
     std::thread server_thread([&]() {
         server.run();
@@ -482,7 +481,7 @@ void test_http2_loopback() {
 
         Server server(std::move(router));
         server.enable_tls(); // Self-signed cert with ALPN h2 & http/1.1
-        server.listen(PORT, "127.0.0.1");
+        server.listen(PORT, "127.0.0.1", Protocol::H1Tls | Protocol::H2);
 
         std::thread server_thread([&]() {
             server.run();

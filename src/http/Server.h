@@ -140,30 +140,26 @@ public:
         return *this;
     }
 
-    // Enable TLS (HTTPS) with ALPN (h2 and http/1.1)
+    // Enable TLS (HTTPS / QUIC) with PEM certificate and key files (or self-signed when omitted)
     Server& enable_tls(const std::string& cert_file = "", const std::string& key_file = "");
 
     struct ListenerConfig {
         uint16_t port{8080};
         std::string host{"0.0.0.0"};
-        bool tls{false};
+        Protocol protocols{Protocol::H1 | Protocol::H2c};
+        std::optional<std::string> alt_svc{}; // nullopt = auto from protocols; "" = disabled
     };
 
-    // Configure listen address and port (plaintext by default, or with explicit TLS setting)
-    Server& listen(uint16_t port, std::string_view host = "0.0.0.0", bool tls = false) {
-        if (port == 0) {
-            throw std::runtime_error("Server configuration error: port must be greater than 0 (1-65535)");
-        }
-        port_ = port;
-        host_ = std::string(host);
-        listeners_.push_back(ListenerConfig{port, std::string(host), tls});
-        return *this;
+    // Configure listen port and enabled protocols (defaults to H1 | H2c on "0.0.0.0")
+    Server& listen(uint16_t port, Protocol protocols = Protocol::H1 | Protocol::H2c) {
+        return listen(ListenerConfig{port, "0.0.0.0", protocols, std::nullopt});
     }
 
-    // Configure a dedicated TLS listen address and port
-    Server& listen_tls(uint16_t port, std::string_view host = "0.0.0.0") {
-        return listen(port, host, true);
+    Server& listen(uint16_t port, std::string_view host, Protocol protocols = Protocol::H1 | Protocol::H2c) {
+        return listen(ListenerConfig{port, std::string(host), protocols, std::nullopt});
     }
+
+    Server& listen(ListenerConfig cfg);
 
     // Full server configuration
     Server& config(const ServerConfig& cfg) noexcept {
@@ -190,13 +186,6 @@ public:
         return *this;
     }
     [[nodiscard]] uint32_t buffer_size() const noexcept { return config_.buffer_size; }
-
-    // Enable/disable HTTP/3 over QUIC
-    Server& enable_http3(bool enable = true) noexcept {
-        config_.enable_http3 = enable;
-        return *this;
-    }
-    [[nodiscard]] bool is_http3_enabled() const noexcept { return config_.enable_http3; }
 
     // Protocol Limits across H1, H2, and H3
     Server& max_body_size(size_t bytes) noexcept { config_.limits.max_body_size = bytes; return *this; }
@@ -288,7 +277,8 @@ public:
     [[nodiscard]] bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
 
 private:
-    core::Task<void> handle_connection(core::EventLoop& loop, core::os_socket_t client_fd);
+    core::Task<void> handle_connection(core::EventLoop& loop, core::os_socket_t client_fd,
+                                       bool allow_h2c, std::string_view alt_svc_hdr);
     core::Task<void> handle_http2_connection(core::EventLoop& loop, core::os_socket_t client_fd, std::string initial_data,
                                               std::optional<core::MultishotRecvStream> existing_stream = std::nullopt);
     core::Task<void> handle_http2_upgrade(core::EventLoop& loop, core::os_socket_t client_fd, Request req, std::string http2_settings,
@@ -297,8 +287,10 @@ private:
     core::Task<void> run_h2_loop(core::EventLoop& loop, core::os_socket_t client_fd, v2::Http2Connection& h2,
                                  std::string initial_data,
                                  std::optional<core::MultishotRecvStream> existing_stream);
-    core::Task<void> handle_tls_connection(core::EventLoop& loop, core::os_socket_t client_fd, uint16_t port);
-    core::Task<void> accept_loop(core::EventLoop& loop, core::os_socket_t listen_fd, uint16_t port, bool is_tls);
+    core::Task<void> handle_tls_connection(core::EventLoop& loop, core::os_socket_t client_fd,
+                                           Protocol protocols, std::string_view h1_alt_svc, std::string_view h2_alt_svc);
+    core::Task<void> accept_loop(core::EventLoop& loop, core::os_socket_t listen_fd,
+                                 Protocol protocols, std::string h1_alt_svc, std::string h2_alt_svc);
     core::os_socket_t create_listen_socket(uint16_t port, const std::string& host);
     void run_event_loop(const std::vector<ListenerConfig>& active_listeners,
                         std::optional<int> cpu_core,

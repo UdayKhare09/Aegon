@@ -43,7 +43,9 @@ int main(int argc, char** argv) {
     }
 
     aegon_server_listen(s, 8080, "0.0.0.0");
-    err = aegon_server_listen_tls(s, 8443, "0.0.0.0");
+    err = aegon_server_listen_protocols(s, 8443, "0.0.0.0",
+                                        AEGON_PROTO_H1_TLS | AEGON_PROTO_H2 | AEGON_PROTO_H3,
+                                        NULL);
     if (err != AEGON_OK) {
         fprintf(stderr, "Failed to listen on TLS port 8443: %s\n", aegon_last_error());
         aegon_server_destroy(s);

@@ -44,10 +44,16 @@ typedef struct aegon_server_config {
     uint32_t ws_auto_ping_interval_sec;  /* 0 = disabled (default) */
     uint32_t ws_ping_timeout_sec;        /* default 10 */
     size_t   ws_initial_buffer_capacity; /* default 4096 */
-
-    /* --- Feature toggles --- */
-    bool enable_http3;               /* default true when TLS active */
 } aegon_server_config_t;
+
+/* Per-listener wire protocol bitmask (matches aegon::http::Protocol). */
+typedef uint8_t aegon_protocol_t;
+#define AEGON_PROTO_NONE   ((aegon_protocol_t)0)
+#define AEGON_PROTO_H1     ((aegon_protocol_t)(1u << 0))
+#define AEGON_PROTO_H1_TLS ((aegon_protocol_t)(1u << 1))
+#define AEGON_PROTO_H2C    ((aegon_protocol_t)(1u << 2))
+#define AEGON_PROTO_H2     ((aegon_protocol_t)(1u << 3))
+#define AEGON_PROTO_H3     ((aegon_protocol_t)(1u << 4))
 
 /* Zeroes the struct, sets struct_size, applies all C++ defaults listed above. */
 AEGON_C_API void aegon_server_config_init(aegon_server_config_t* cfg);
@@ -68,15 +74,21 @@ AEGON_C_API void aegon_server_destroy(aegon_server_t* server);
 AEGON_C_API aegon_err_t aegon_server_set_config(aegon_server_t* server,
                                                 const aegon_server_config_t* cfg);
 
-/* --- Listeners (Server::{listen,listen_tls}) — call BEFORE run. ---
+/* --- Listeners (Server::listen) — call BEFORE run. ---
  * host may be NULL ("0.0.0.0"). port must be 1..65535.
- * Multiple listeners accumulate, exactly like C++. */
+ * Multiple listeners accumulate, exactly like C++.
+ * aegon_server_listen binds H1 | H2c; aegon_server_listen_protocols allows
+ * selecting any combination of AEGON_PROTO_* flags and optional alt_svc
+ * (NULL = auto-derived from protocols, "" = suppressed). */
 AEGON_C_API aegon_err_t aegon_server_listen(aegon_server_t* server, uint16_t port,
                                             const char* host);
-AEGON_C_API aegon_err_t aegon_server_listen_tls(aegon_server_t* server, uint16_t port,
-                                                const char* host);
+AEGON_C_API aegon_err_t aegon_server_listen_protocols(aegon_server_t* server,
+                                                      uint16_t port,
+                                                      const char* host,
+                                                      aegon_protocol_t protocols,
+                                                      const char* alt_svc);
 
-/* --- TLS (Server::enable_tls) — call BEFORE listen_tls/run. ---
+/* --- TLS (Server::enable_tls) — call BEFORE run when H1_TLS/H2/H3 is used. ---
  * PEM paths, copied. Empty strings -> Aegon's embedded self-signed dev certificate
  * (C++ default behavior). */
 AEGON_C_API aegon_err_t aegon_server_enable_tls(aegon_server_t* server,

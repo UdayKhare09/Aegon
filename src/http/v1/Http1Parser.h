@@ -317,6 +317,9 @@ public:
                         std::string_view final_coding = codings.back();
                         if (iequals(final_coding, "chunked") || final_coding.starts_with("chunked;")) {
                             is_chunked = true;
+                        } else if (chunked_count > 0) {
+                            // RFC 9112 §6.3: chunked present but not final coding -> 400 Bad Request
+                            return ParseStatus::Error;
                         } else {
                             return ParseStatus::NotImplemented;
                         }
