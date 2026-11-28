@@ -215,8 +215,6 @@ struct TimeoutAwaiter : IoAwaiter {
     static constexpr size_t npos = static_cast<size_t>(-1);
     uint64_t deadline_ns{0};
     size_t heap_index{npos};
-    TimeoutAwaiter* timer_prev{nullptr};
-    TimeoutAwaiter* timer_next{nullptr};
 
     TimeoutAwaiter(IoEngine& e, uint64_t n) noexcept
         : engine(e), ns(n),

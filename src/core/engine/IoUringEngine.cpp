@@ -180,11 +180,11 @@ struct io_uring_sqe* IoUringEngine::acquire_sqe() noexcept {
 
 int IoUringEngine::submit_and_wait(uint32_t min_complete) {
     if (!initialized_) return -1;
-    if (active_timers_ == 0 || min_complete == 0) {
+    if (timers_.empty() || min_complete == 0) {
         return io_uring_submit_and_wait(&ring_, min_complete);
     }
     const uint64_t now = now_ns_ ? now_ns_ : monotonic_ns();
-    const uint64_t due = earliest_due_ns();
+    const uint64_t due = timers_.front()->deadline_ns;
     if (due <= now || io_uring_cq_ready(&ring_) > 0) {
         return io_uring_submit_and_get_events(&ring_);
     }
@@ -199,7 +199,6 @@ int IoUringEngine::submit_and_wait(uint32_t min_complete) {
 
 size_t IoUringEngine::process_completions() noexcept {
     if (!initialized_) return 0;
-    now_ns_ = 0;
 
     struct io_uring_cqe* cqe = nullptr;
     unsigned head = 0;
@@ -443,167 +442,75 @@ void IoUringEngine::submit_poll(PollAwaiter& aw) noexcept {
     io_uring_sqe_set_data(sqe, &aw);
 }
 
-void IoUringEngine::wheel_insert(TimeoutAwaiter& aw, uint64_t due_tick) noexcept {
-    if (due_tick < wheel_cursor_tick_) {
-        due_tick = wheel_cursor_tick_;
-    }
-    const uint64_t delta = due_tick - wheel_cursor_tick_;
-    if (delta < TIMER_WHEEL_SIZE) {
-        const size_t slot = static_cast<size_t>(due_tick & TIMER_WHEEL_MASK);
-        TimeoutAwaiter* old_head = wheel_[slot];
-        aw.timer_prev = nullptr;
-        aw.timer_next = old_head;
-        if (old_head) {
-            old_head->timer_prev = &aw;
-        } else {
-            wheel_bitmap_[slot >> 6] |= (1ULL << (slot & 63));
-        }
-        wheel_[slot] = &aw;
-        aw.heap_index = slot;
-    } else {
-        aw.timer_prev = nullptr;
-        aw.timer_next = nullptr;
-        aw.heap_index = TIMER_OVERFLOW_SLOT;
-        overflow_timers_.push_back(&aw);
-    }
-    ++active_timers_;
+void IoUringEngine::timer_swap(size_t a, size_t b) noexcept {
+    std::swap(timers_[a], timers_[b]);
+    timers_[a]->heap_index = a;
+    timers_[b]->heap_index = b;
 }
 
-void IoUringEngine::wheel_unlink(TimeoutAwaiter& aw) noexcept {
-    const size_t slot = aw.heap_index;
-    if (slot == TimeoutAwaiter::npos) return;
-    if (slot == TIMER_OVERFLOW_SLOT) {
-        for (size_t i = 0; i < overflow_timers_.size(); ++i) {
-            if (overflow_timers_[i] == &aw) {
-                overflow_timers_[i] = overflow_timers_.back();
-                overflow_timers_.pop_back();
-                break;
-            }
-        }
-    } else {
-        if (aw.timer_prev) {
-            aw.timer_prev->timer_next = aw.timer_next;
-        } else {
-            wheel_[slot] = aw.timer_next;
-        }
-        if (aw.timer_next) {
-            aw.timer_next->timer_prev = aw.timer_prev;
-        }
-        if (!wheel_[slot]) {
-            wheel_bitmap_[slot >> 6] &= ~(1ULL << (slot & 63));
-        }
+void IoUringEngine::timer_sift_up(size_t i) noexcept {
+    while (i > 0) {
+        size_t parent = (i - 1) / 2;
+        if (timers_[parent]->deadline_ns <= timers_[i]->deadline_ns) break;
+        timer_swap(i, parent);
+        i = parent;
     }
-    aw.timer_prev = nullptr;
-    aw.timer_next = nullptr;
-    aw.heap_index = TimeoutAwaiter::npos;
-    --active_timers_;
 }
 
-uint64_t IoUringEngine::earliest_due_ns() const noexcept {
-    uint64_t best = UINT64_MAX;
-    const size_t num_words = TIMER_WHEEL_SIZE / 64;
-    const size_t start_slot = static_cast<size_t>(wheel_cursor_tick_ & TIMER_WHEEL_MASK);
-    const size_t start_word = start_slot >> 6;
-    const unsigned start_bit = static_cast<unsigned>(start_slot & 63);
-
-    uint64_t w0 = wheel_bitmap_[start_word] & (~0ULL << start_bit);
-    if (w0 != 0) {
-        unsigned b = static_cast<unsigned>(std::countr_zero(w0));
-        uint64_t delta = b - start_bit;
-        best = (wheel_cursor_tick_ + delta) << TIMER_TICK_SHIFT;
-    } else {
-        for (size_t step = 1; step < num_words; ++step) {
-            size_t wi = (start_word + step) & (num_words - 1);
-            if (wheel_bitmap_[wi] != 0) {
-                unsigned b = static_cast<unsigned>(std::countr_zero(wheel_bitmap_[wi]));
-                uint64_t delta = step * 64ULL - start_bit + b;
-                best = (wheel_cursor_tick_ + delta) << TIMER_TICK_SHIFT;
-                break;
-            }
-        }
-        if (best == UINT64_MAX && start_bit > 0) {
-            uint64_t wrap_w = wheel_bitmap_[start_word] & ((1ULL << start_bit) - 1ULL);
-            if (wrap_w != 0) {
-                unsigned b = static_cast<unsigned>(std::countr_zero(wrap_w));
-                uint64_t delta = TIMER_WHEEL_SIZE - start_bit + b;
-                best = (wheel_cursor_tick_ + delta) << TIMER_TICK_SHIFT;
-            }
-        }
+void IoUringEngine::timer_sift_down(size_t i) noexcept {
+    const size_t n = timers_.size();
+    while (true) {
+        size_t l = 2 * i + 1, r = l + 1, m = i;
+        if (l < n && timers_[l]->deadline_ns < timers_[m]->deadline_ns) m = l;
+        if (r < n && timers_[r]->deadline_ns < timers_[m]->deadline_ns) m = r;
+        if (m == i) break;
+        timer_swap(i, m);
+        i = m;
     }
+}
 
-    for (const TimeoutAwaiter* aw : overflow_timers_) {
-        if (aw->deadline_ns < best) best = aw->deadline_ns;
+void IoUringEngine::timer_remove(size_t i) noexcept {
+    TimeoutAwaiter* gone = timers_[i];
+    const size_t last = timers_.size() - 1;
+    if (i != last) {
+        timer_swap(i, last);
     }
-    return best;
+    timers_.pop_back();
+    gone->heap_index = TimeoutAwaiter::npos;
+    if (i < timers_.size()) {
+        timer_sift_down(i);
+        timer_sift_up(i);
+    }
 }
 
 void IoUringEngine::submit_timeout(TimeoutAwaiter& aw) noexcept {
-    if (now_ns_ == 0) {
-        now_ns_ = monotonic_ns();
-    }
-    const uint64_t now = now_ns_;
-    aw.deadline_ns = now + aw.ns;
-    const uint64_t now_tick = now >> TIMER_TICK_SHIFT;
-    if (active_timers_ == 0) {
-        wheel_cursor_tick_ = now_tick;
-    }
-    const uint64_t due_tick = (aw.ns == 0)
-        ? now_tick
-        : ((aw.deadline_ns + ((1ULL << TIMER_TICK_SHIFT) - 1ULL)) >> TIMER_TICK_SHIFT);
-    wheel_insert(aw, due_tick);
+    aw.deadline_ns = monotonic_ns() + aw.ns;
+    aw.heap_index = timers_.size();
+    timers_.push_back(&aw);
+    timer_sift_up(aw.heap_index);
 }
 
 void IoUringEngine::cancel_timeout(TimeoutAwaiter& aw) noexcept {
-    wheel_unlink(aw);
+    if (aw.heap_index != TimeoutAwaiter::npos && aw.heap_index < timers_.size() &&
+        timers_[aw.heap_index] == &aw) {
+        timer_remove(aw.heap_index);
+    }
 }
 
 size_t IoUringEngine::fire_timers() noexcept {
-    if (active_timers_ == 0) {
+    if (timers_.empty()) {
         now_ns_ = 0;
         return 0;
     }
     const uint64_t now = monotonic_ns();
     now_ns_ = now;
-    const uint64_t now_tick = now >> TIMER_TICK_SHIFT;
     size_t fired = 0;
-
-    if (now_tick >= wheel_cursor_tick_) {
-        const uint64_t span = std::min<uint64_t>(now_tick - wheel_cursor_tick_ + 1ULL, TIMER_WHEEL_SIZE);
-        for (uint64_t i = 0; i < span; ++i) {
-            const size_t slot = static_cast<size_t>((wheel_cursor_tick_ + i) & TIMER_WHEEL_MASK);
-            while (TimeoutAwaiter* aw = wheel_[slot]) {
-                wheel_unlink(*aw);
-                ++fired;
-                aw->on_completion(-ETIME, 0);
-            }
-        }
-        wheel_cursor_tick_ = now_tick + 1ULL;
-    }
-
-    if (!overflow_timers_.empty()) {
-        size_t i = 0;
-        while (i < overflow_timers_.size()) {
-            TimeoutAwaiter* aw = overflow_timers_[i];
-            if (aw->deadline_ns <= now) {
-                overflow_timers_[i] = overflow_timers_.back();
-                overflow_timers_.pop_back();
-                aw->heap_index = TimeoutAwaiter::npos;
-                --active_timers_;
-                ++fired;
-                aw->on_completion(-ETIME, 0);
-            } else {
-                const uint64_t due_tick = (aw->deadline_ns + ((1ULL << TIMER_TICK_SHIFT) - 1ULL)) >> TIMER_TICK_SHIFT;
-                if (due_tick >= wheel_cursor_tick_ && (due_tick - wheel_cursor_tick_) < TIMER_WHEEL_SIZE) {
-                    overflow_timers_[i] = overflow_timers_.back();
-                    overflow_timers_.pop_back();
-                    aw->heap_index = TimeoutAwaiter::npos;
-                    --active_timers_;
-                    wheel_insert(*aw, due_tick);
-                } else {
-                    ++i;
-                }
-            }
-        }
+    while (!timers_.empty() && timers_.front()->deadline_ns <= now) {
+        TimeoutAwaiter* aw = timers_.front();
+        timer_remove(0);
+        ++fired;
+        // Same result an IORING_OP_TIMEOUT that ran out delivers.
+        aw->on_completion(-ETIME, 0);
     }
     return fired;
 }
