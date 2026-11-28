@@ -5,6 +5,7 @@
 
 #include <pthread.h>
 #include <sched.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 namespace aegon::core {
@@ -99,6 +100,9 @@ void EventLoop::stop() noexcept {
 }
 
 void EventLoop::run() {
+#ifdef PR_SET_TIMERSLACK
+    ::prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0);
+#endif
     struct LoopGuard {
         EventLoop* prev;
         explicit LoopGuard(EventLoop* cur) noexcept : prev(t_current_loop) {

@@ -22,7 +22,7 @@ struct RouteParam {
 
 class Request {
 public:
-    static constexpr size_t MAX_ROUTE_PARAMS = 16;
+    static constexpr size_t MAX_ROUTE_PARAMS = 4;
 
     [[nodiscard]] static inline std::string url_decode(std::string_view in) {
         return url_decode_string(in);
@@ -101,6 +101,22 @@ public:
     [[nodiscard]] size_t param_count() const noexcept { return param_count_; }
     [[nodiscard]] std::span<const RouteParam> params() const noexcept {
         return {params_.data(), param_count_};
+    }
+
+    void rebase_views(const char* old_base, size_t old_len, const char* new_base) noexcept {
+        auto fix = [&](std::string_view& sv) noexcept {
+            if (!sv.empty() && sv.data() >= old_base && sv.data() < old_base + old_len) {
+                sv = std::string_view(new_base + (sv.data() - old_base), sv.size());
+            }
+        };
+        fix(path_);
+        fix(query_);
+        fix(body_);
+        fix(sec_websocket_key_);
+        headers_.rebase_views(old_base, old_len, new_base);
+        for (size_t i = 0; i < param_count_; ++i) {
+            fix(params_[i].value);
+        }
     }
 
 

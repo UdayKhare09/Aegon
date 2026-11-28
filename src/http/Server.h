@@ -27,6 +27,12 @@ namespace v3 {
 class Http3Server;
 }
 
+namespace v1 {
+class FastH1Conn;
+struct FastH1Callbacks;
+struct FastH1ConnList;
+}
+
 class Server {
 public:
     Server();
@@ -284,13 +290,18 @@ private:
     core::Task<void> handle_http2_upgrade(core::EventLoop& loop, core::os_socket_t client_fd, Request req, std::string http2_settings,
                                           std::string initial_data,
                                           std::optional<core::MultishotRecvStream> existing_stream = std::nullopt);
+    core::Task<void> handle_http2_upgrade_raw(core::EventLoop& loop, core::os_socket_t client_fd,
+                                              Request req, std::string raw_req, std::string http2_settings,
+                                              std::string initial_data);
     core::Task<void> run_h2_loop(core::EventLoop& loop, core::os_socket_t client_fd, v2::Http2Connection& h2,
                                  std::string initial_data,
                                  std::optional<core::MultishotRecvStream> existing_stream);
     core::Task<void> handle_tls_connection(core::EventLoop& loop, core::os_socket_t client_fd,
-                                           Protocol protocols, std::string_view h1_alt_svc, std::string_view h2_alt_svc);
+                                           Protocol protocols, std::string_view h1_alt_svc, std::string_view h2_alt_svc,
+                                           v1::FastH1ConnList& fast_conns);
     core::Task<void> accept_loop(core::EventLoop& loop, core::os_socket_t listen_fd,
-                                 Protocol protocols, std::string h1_alt_svc, std::string h2_alt_svc);
+                                 Protocol protocols, std::string h1_alt_svc, std::string h2_alt_svc,
+                                 v1::FastH1ConnList& fast_conns, const v1::FastH1Callbacks& fast_cbs);
     core::os_socket_t create_listen_socket(uint16_t port, const std::string& host);
     void run_event_loop(const std::vector<ListenerConfig>& active_listeners,
                         std::optional<int> cpu_core,

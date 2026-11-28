@@ -9,7 +9,7 @@
 #include <cstddef>
 #include <span>
 #include <string_view>
-#include <deque>
+#include <vector>
 #include <memory>
 #include <algorithm>
 #include <cstring>
@@ -215,6 +215,8 @@ struct TimeoutAwaiter : IoAwaiter {
     static constexpr size_t npos = static_cast<size_t>(-1);
     uint64_t deadline_ns{0};
     size_t heap_index{npos};
+    TimeoutAwaiter* timer_prev{nullptr};
+    TimeoutAwaiter* timer_next{nullptr};
 
     TimeoutAwaiter(IoEngine& e, uint64_t n) noexcept
         : engine(e), ns(n),
@@ -329,6 +331,27 @@ struct FallocateAwaiter : IoAwaiter {
 
 class MultishotAcceptStream {
 public:
+    template <typename T>
+    struct BacklogQueue {
+        std::vector<T> buf{};
+        size_t head{0};
+
+        [[nodiscard]] bool empty() const noexcept { return head >= buf.size(); }
+        [[nodiscard]] const T& front() const noexcept { return buf[head]; }
+        void pop_front() noexcept {
+            ++head;
+            if (head >= buf.size()) {
+                head = 0;
+                if (buf.capacity() > 64) {
+                    std::vector<T>{}.swap(buf);
+                } else {
+                    buf.clear();
+                }
+            }
+        }
+        void push_back(const T& v) { buf.push_back(v); }
+    };
+
     struct StreamState : IoAwaiter {
         IoEngine& engine;
         os_socket_t listen_fd{INVALID_OS_SOCKET};
@@ -339,7 +362,7 @@ public:
         // A result handed straight to a waiting coroutine. It is consumed exactly once by
         // await_resume: a stream that has finished must not replay its last accepted fd.
         bool has_result{false};
-        std::deque<AcceptResult> backlog{};
+        BacklogQueue<AcceptResult> backlog{};
         AcceptResult current_result{};
 
         StreamState(IoEngine& e, os_socket_t fd, bool direct = false) noexcept
@@ -417,7 +440,7 @@ public:
         // See MultishotAcceptStream::StreamState::has_result: delivered once, never replayed
         // (a replay would hand the same provided-buffer id out twice).
         bool has_result{false};
-        std::deque<RecvResult> backlog{};
+        MultishotAcceptStream::BacklogQueue<RecvResult> backlog{};
         RecvResult current_result{};
 
         StreamState(IoEngine& e, os_socket_t fd, uint16_t b) noexcept
@@ -539,6 +562,14 @@ public:
     [[nodiscard]] virtual bool has_direct_fds() const noexcept { return false; }
     [[nodiscard]] virtual unsigned direct_fd_slots() const noexcept { return 0; }
     virtual void register_buffer_pool(BufferPool& pool, bool register_buffers = true) { (void)pool; (void)register_buffers; }
+
+    // Direct callback-driven multishot recv (io_uring zero-coroutine fast path)
+    [[nodiscard]] virtual bool supports_raw_multishot() const noexcept { return false; }
+    virtual void submit_raw_multishot_recv(IoAwaiter& aw, os_socket_t fd, uint16_t bgid) noexcept {
+        (void)aw; (void)fd; (void)bgid;
+    }
+    virtual void cancel_raw_multishot_recv(IoAwaiter& aw) noexcept { (void)aw; }
+    virtual void submit_close_fd(os_socket_t fd) noexcept { close_socket(fd); }
 
     // High-level awaiter factory methods
     [[nodiscard]] AcceptAwaiter accept_once(os_socket_t listen_fd) noexcept {

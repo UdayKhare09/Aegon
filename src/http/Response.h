@@ -22,7 +22,9 @@ public:
         version_ = HttpVersion::Http1_1;
         status_ = StatusCode::Ok;
         headers_.clear();
-        trailers_.clear();
+        if (trailers_) {
+            trailers_->clear();
+        }
         is_trailers_only_ = false;
         body_.clear();
         body_view_ = {};
@@ -60,10 +62,10 @@ public:
     }
 
     Response& set_header_owned(std::string name, std::string value) {
-        owned_strings_.push_back(std::move(name));
-        std::string_view n = owned_strings_.back();
-        owned_strings_.push_back(std::move(value));
-        std::string_view v = owned_strings_.back();
+        owned_strings_.push_back(std::make_unique<std::string>(std::move(name)));
+        std::string_view n = *owned_strings_.back();
+        owned_strings_.push_back(std::make_unique<std::string>(std::move(value)));
+        std::string_view v = *owned_strings_.back();
         headers_.set(n, v);
         return *this;
     }
@@ -73,9 +75,8 @@ public:
      * Appends a Set-Cookie header per RFC 6265. Supports multiple cookies per response.
      */
     Response& set_cookie(const CookieOptions& options) {
-        std::string cookie_str = format_cookie(options);
-        owned_strings_.push_back(std::move(cookie_str));
-        headers_.add("Set-Cookie", owned_strings_.back());
+        owned_strings_.push_back(std::make_unique<std::string>(format_cookie(options)));
+        headers_.add("Set-Cookie", *owned_strings_.back());
         return *this;
     }
 
@@ -256,22 +257,25 @@ public:
     [[nodiscard]] HeaderMap& headers() noexcept { return headers_; }
 
     Response& trailer(std::string_view name, std::string_view value) {
-        trailers_.set(name, value);
+        ensure_trailers().set(name, value);
         return *this;
     }
 
     Response& set_trailer_owned(std::string name, std::string value) {
-        owned_strings_.push_back(std::move(name));
-        std::string_view n = owned_strings_.back();
-        owned_strings_.push_back(std::move(value));
-        std::string_view v = owned_strings_.back();
-        trailers_.set(n, v);
+        owned_strings_.push_back(std::make_unique<std::string>(std::move(name)));
+        std::string_view n = *owned_strings_.back();
+        owned_strings_.push_back(std::make_unique<std::string>(std::move(value)));
+        std::string_view v = *owned_strings_.back();
+        ensure_trailers().set(n, v);
         return *this;
     }
 
-    [[nodiscard]] const HeaderMap& trailers() const noexcept { return trailers_; }
-    [[nodiscard]] HeaderMap& trailers() noexcept { return trailers_; }
-    [[nodiscard]] bool has_trailers() const noexcept { return !trailers_.empty(); }
+    [[nodiscard]] const HeaderMap& trailers() const noexcept {
+        static const HeaderMap empty_map{};
+        return trailers_ ? *trailers_ : empty_map;
+    }
+    [[nodiscard]] HeaderMap& trailers() { return ensure_trailers(); }
+    [[nodiscard]] bool has_trailers() const noexcept { return trailers_ && !trailers_->empty(); }
 
     Response& trailers_only(bool val = true) noexcept {
         is_trailers_only_ = val;
@@ -294,10 +298,17 @@ public:
     }
 
 private:
+    HeaderMap& ensure_trailers() {
+        if (!trailers_) {
+            trailers_ = std::make_unique<HeaderMap>();
+        }
+        return *trailers_;
+    }
+
     HttpVersion version_{HttpVersion::Http1_1};
     StatusCode status_{StatusCode::Ok};
     HeaderMap headers_{};
-    HeaderMap trailers_{};
+    std::unique_ptr<HeaderMap> trailers_{};
     std::string body_{};
     std::string_view body_view_{};
     bool is_chunked_{false};
@@ -307,7 +318,7 @@ private:
     std::string file_path_{};
     std::shared_ptr<storage::File> file_handle_{nullptr};
     size_t file_size_{0};
-    std::deque<std::string> owned_strings_{};
+    std::vector<std::unique_ptr<std::string>> owned_strings_{};
     std::shared_ptr<const void> body_owner_{};
 };
 

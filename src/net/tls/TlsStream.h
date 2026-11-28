@@ -6,6 +6,8 @@
 #include "net/tls/TlsContext.h"
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <array>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -13,6 +15,29 @@
 #include <vector>
 
 namespace aegon::net::tls {
+
+/**
+ * @brief Lightweight post-handshake TLS 1.3 AES-GCM session state (~224B + empty string).
+ * Allows freeing OpenSSL's SSL* (~20-40KB) immediately after the TLS 1.3 handshake completes.
+ */
+struct Tls13FastKeys {
+    uint8_t rx_key[32]{};
+    uint8_t tx_key[32]{};
+    uint8_t rx_iv[12]{};
+    uint8_t tx_iv[12]{};
+    uint64_t rx_seq{0};
+    uint64_t tx_seq{0};
+    uint8_t rx_secret[48]{};
+    uint8_t tx_secret[48]{};
+    uint8_t key_len{0};     // 16 (AES-128-GCM) or 32 (AES-256-GCM)
+    uint8_t secret_len{0};  // 32 (SHA-256) or 48 (SHA-384)
+    bool ktls_tx{false};
+    std::string rx_cipher_accum{};
+};
+
+void hkdf_expand_label(const EVP_MD* md, const uint8_t* secret, size_t secret_len,
+                       const char* label, size_t label_len,
+                       uint16_t out_len, uint8_t* out) noexcept;
 
 /**
  * @brief High-performance asynchronous TLS stream wrapper using memory BIOs and io_uring.
@@ -73,11 +98,15 @@ public:
     void set_alpn_wire(const AlpnWireView* wire) noexcept;
 
     /**
-     * @brief Captures server traffic secret from TLS 1.3 keylog callback for kTLS programming.
+     * @brief Captures client or server traffic secret from TLS 1.3 keylog callback.
      */
-    void set_server_traffic_secret(std::string_view hex_secret) {
-        server_traffic_secret_ = hex_secret;
-    }
+    void set_traffic_secret_hex(bool is_server, std::string_view hex_secret) noexcept;
+
+    /**
+     * @brief If handshake finished with TLS 1.3 AES-128/256-GCM and no buffered SSL state,
+     * extracts compact symmetric keys, returns any unconsumed handshake carry bytes, and frees SSL*.
+     */
+    [[nodiscard]] std::unique_ptr<Tls13FastKeys> try_extract_tls13_fast_keys(std::string& remaining_rx);
 
     [[nodiscard]] core::os_socket_t native_handle() const noexcept { return client_fd_; }
     [[nodiscard]] SSL* native_ssl() const noexcept { return ssl_; }
@@ -114,7 +143,10 @@ private:
     bool handshake_done_{false};
     bool ktls_tx_{false};
     bool ktls_allowed_{false};
-    std::string server_traffic_secret_{};
+    std::array<uint8_t, 48> client_secret_{};
+    std::array<uint8_t, 48> server_secret_{};
+    uint8_t client_secret_len_{0};
+    uint8_t server_secret_len_{0};
     // After the handshake, ciphertext arrives through one armed multishot recv instead of a
     // one-shot recv per read.
     std::optional<core::MultishotRecvStream> rx_{};

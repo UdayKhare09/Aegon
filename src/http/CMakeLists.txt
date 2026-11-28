@@ -6,6 +6,7 @@ add_library(aegon_http
     RadixTree.cpp
     Router.cpp
     Server.cpp
+    v1/FastH1Conn.cpp
     v1/Http1Connection.cpp
     v1/Http1Serializer.cpp
     v2/Http2Connection.cpp

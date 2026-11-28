@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <bit>
 #include "core/engine/IoEngine.h"
 #include <liburing.h>
 #include <unordered_set>
@@ -61,6 +63,11 @@ public:
     void submit_multishot_recv(MultishotRecvStream::StreamState& st) noexcept override;
     void cancel_multishot_recv(MultishotRecvStream::StreamState& st) noexcept override;
 
+    [[nodiscard]] bool supports_raw_multishot() const noexcept override { return true; }
+    void submit_raw_multishot_recv(IoAwaiter& aw, os_socket_t fd, uint16_t bgid) noexcept override;
+    void cancel_raw_multishot_recv(IoAwaiter& aw) noexcept override;
+    void submit_close_fd(os_socket_t fd) noexcept override;
+
     bool register_direct_fds(unsigned count) noexcept override;
     void update_direct_fd(unsigned slot, int fd) override;
     void remove_direct_fd(unsigned slot) noexcept override;
@@ -93,15 +100,23 @@ private:
     int wakeup_fd_{-1};
     std::unordered_set<uint64_t> cancelled_user_data_{};
 
-    // Timers live in userspace: a binary min-heap of armed awaiters (each knows its slot),
-    // expired after every completion batch. The ring wait is bounded by the earliest
-    // deadline (IORING_ENTER_EXT_ARG), so a timeout costs no SQE, no kernel hrtimer and no CQE.
-    std::vector<TimeoutAwaiter*> timers_{};
-    uint64_t now_ns_{0};  // clock at the last fire_timers(), reused to bound the next wait
-    void timer_swap(size_t a, size_t b) noexcept;
-    void timer_sift_up(size_t i) noexcept;
-    void timer_sift_down(size_t i) noexcept;
-    void timer_remove(size_t i) noexcept;
+    // Hashed intrusive timing wheel (65.536us resolution, 4096 slots = 268.4ms window) +
+    // overflow list for longer timers. O(1) insert and O(1) cancel with zero heap allocations.
+    static constexpr uint32_t TIMER_TICK_SHIFT = 16; // 65,536 ns per tick
+    static constexpr size_t   TIMER_WHEEL_SIZE = 4096;
+    static constexpr size_t   TIMER_WHEEL_MASK = TIMER_WHEEL_SIZE - 1;
+    static constexpr size_t   TIMER_OVERFLOW_SLOT = TIMER_WHEEL_SIZE;
+
+    std::array<TimeoutAwaiter*, TIMER_WHEEL_SIZE> wheel_{};
+    std::array<uint64_t, TIMER_WHEEL_SIZE / 64> wheel_bitmap_{};
+    std::vector<TimeoutAwaiter*> overflow_timers_{};
+    uint64_t wheel_cursor_tick_{0};
+    size_t active_timers_{0};
+    uint64_t now_ns_{0}; // clock at the last fire_timers(), reused to bound the next wait
+
+    void wheel_insert(TimeoutAwaiter& aw, uint64_t due_tick) noexcept;
+    void wheel_unlink(TimeoutAwaiter& aw) noexcept;
+    [[nodiscard]] uint64_t earliest_due_ns() const noexcept;
     size_t fire_timers() noexcept;
 
     struct PostedCompletion {

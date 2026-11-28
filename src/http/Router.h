@@ -147,6 +147,7 @@ public:
                 entry.has_handler[idx] = true;
                 entry.has_any_handler = true;
             }
+            rebuild_flat_static();
         }
 
         // Tier 2: Radix Tree registration
@@ -235,37 +236,42 @@ public:
     using MatchResult = RadixTree::MatchResult;
 
     [[nodiscard]] MatchResult match(Request& req) const {
-        // Fast-Path Tier 1: O(1) exact static route lookup with 0 heap allocations
+        // Fast-Path Tier 1: O(1) open-addressed static route lookup with 0 heap allocations
         std::string_view req_path = req.path();
         if (req_path.empty()) {
             req_path = "/";
-        } else if (req_path.size() > 1 && req_path.ends_with('/')) {
+        } else if (req_path.size() > 1 && req_path.back() == '/') [[unlikely]] {
             req_path.remove_suffix(1);
         }
 
-        auto it = static_routes_.find(req_path);
-        if (it != static_routes_.end()) {
-            size_t midx = static_cast<size_t>(req.method());
-            if (midx < it->second.handlers.size() && it->second.has_handler[midx]) {
-                return MatchResult{
-                    .handler = &it->second.handlers[midx],
-                    .route_found = true,
-                    .method_not_allowed = false
-                };
-            }
-            // Path matched statically, but method was not registered
-            uint16_t mask = 0;
-            for (size_t i = 0; i < it->second.has_handler.size(); ++i) {
-                if (it->second.has_handler[i]) {
-                    mask |= static_cast<uint16_t>(1U << i);
+        if (!flat_static_.empty()) [[likely]] {
+            const uint64_t h = hash_path(req_path);
+            size_t slot_idx = static_cast<size_t>(h) & flat_static_mask_;
+            while (const auto* entry = flat_static_[slot_idx].entry) {
+                if (flat_static_[slot_idx].hash == h && *flat_static_[slot_idx].path == req_path) {
+                    size_t midx = static_cast<size_t>(req.method());
+                    if (midx < entry->handlers.size() && entry->has_handler[midx]) {
+                        return MatchResult{
+                            .handler = &entry->handlers[midx],
+                            .route_found = true,
+                            .method_not_allowed = false
+                        };
+                    }
+                    uint16_t mask = 0;
+                    for (size_t i = 0; i < entry->has_handler.size(); ++i) {
+                        if (entry->has_handler[i]) {
+                            mask |= static_cast<uint16_t>(1U << i);
+                        }
+                    }
+                    return MatchResult{
+                        .handler = nullptr,
+                        .route_found = true,
+                        .method_not_allowed = true,
+                        .allowed_methods = mask
+                    };
                 }
+                slot_idx = (slot_idx + 1) & flat_static_mask_;
             }
-            return MatchResult{
-                .handler = nullptr,
-                .route_found = true,
-                .method_not_allowed = true,
-                .allowed_methods = mask
-            };
         }
 
         // Tier 2: Dynamic / parameterized / wildcard Radix Tree resolution
@@ -374,38 +380,54 @@ public:
         }
     }
 
-    /**
-     * @brief Dispatches an inbound request to its matched route handler within a global exception boundary.
-     *
-     * Catches unhandled exceptions and invokes error_handler or returns standard RFC 7807 500 JSON.
-     * Invokes custom or standard RFC 7807 handlers for 404 (Not Found) and 405 (Method Not Allowed).
-     *
-     * @param sse_writer  Optional write-back function injected by the connection layer for SSE routes.
-     *                    When non-null, ctx.sse() will return an SseStream backed by this function.
-     */
-    core::Task<void> dispatch(Request& req, Response& res, const ServiceRegistry* services,
-                              SseWriteFn sse_writer = nullptr,
-                              SseProvider sse_provider = {},
-                              std::function<core::Task<void>(std::string)> grpc_writer = nullptr,
-                              std::shared_ptr<grpc::GrpcInboundChannel> grpc_inbound = nullptr) const {
-        if (req.method() == Method::OPTIONS && req.path() == "*") {
+    [[nodiscard]] bool dispatch_sync_or_match(Request& req, Response& res, Context& ctx, MatchResult& out_match) const {
+        if (req.method() == Method::OPTIONS && req.path() == "*") [[unlikely]] {
             res.status(StatusCode::Ok).header("Allow", "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH").text("");
-            co_return;
+            return true;
         }
 
-        auto match_res = match(req);
-        Context ctx(req, res, services);
-        if (sse_writer) {
-            ctx.set_sse_writer(std::move(sse_writer));
-        } else if (sse_provider.build) {
-            ctx.set_sse_provider(sse_provider);
+        out_match = match(req);
+        if (!global_middleware_.empty()) [[unlikely]] {
+            return false;
         }
-        if (grpc_writer) {
-            ctx.set_grpc_writer(std::move(grpc_writer));
+
+        if (!out_match.route_found || out_match.handler == nullptr) [[unlikely]] {
+            if (out_match.method_not_allowed && !method_not_allowed_handler_) {
+                std::string allow_str;
+                for (size_t i = 0; i < 9; ++i) {
+                    if (out_match.allowed_methods & (1U << i)) {
+                        if (!allow_str.empty()) allow_str.append(", ");
+                        allow_str.append(to_string(static_cast<Method>(i)));
+                    }
+                }
+                if (!allow_str.empty()) {
+                    res.set_header_owned("Allow", std::move(allow_str));
+                }
+                ctx.problem(StatusCode::MethodNotAllowed, "Method Not Allowed",
+                            "Method " + std::string(to_string(req.method())) + " is not allowed for " + std::string(req.path()));
+                return true;
+            }
+            if (!out_match.method_not_allowed && !not_found_handler_) {
+                ctx.problem(StatusCode::NotFound, "Not Found",
+                            "Cannot " + std::string(to_string(req.method())) + " " + std::string(req.path()));
+                return true;
+            }
+            return false;
         }
-        if (grpc_inbound) {
-            ctx.set_grpc_inbound(std::move(grpc_inbound));
+
+        if (!out_match.handler->is_sync()) [[unlikely]] {
+            return false;
         }
+
+        return dispatch_sync(req, res, ctx.services(), ctx, out_match.handler);
+    }
+
+    /**
+     * @brief Dispatches an already-matched request within a global exception boundary.
+     */
+    core::Task<void> dispatch_matched(MatchResult match_res, Context& ctx) const {
+        Request& req = ctx.req();
+        Response& res = ctx.res();
 
         // Fast-path hot path: Exact route found, no global middleware
         if (match_res.route_found && match_res.handler != nullptr && global_middleware_.empty()) [[likely]] {
@@ -460,7 +482,6 @@ public:
                     co_await (*match_res.handler)(ctx);
                 }
             } else if (match_res.method_not_allowed) {
-                // RFC 9110 §15.5.6: Server generating a 405 MUST generate an Allow header field
                 std::string allow_str;
                 for (size_t i = 0; i < 9; ++i) {
                     if (match_res.allowed_methods & (1U << i)) {
@@ -568,8 +589,81 @@ public:
         }
     }
 
+    /**
+     * @brief Dispatches an inbound request to its matched route handler within a global exception boundary.
+     *
+     * Catches unhandled exceptions and invokes error_handler or returns standard RFC 7807 500 JSON.
+     * Invokes custom or standard RFC 7807 handlers for 404 (Not Found) and 405 (Method Not Allowed).
+     *
+     * @param sse_writer  Optional write-back function injected by the connection layer for SSE routes.
+     *                    When non-null, ctx.sse() will return an SseStream backed by this function.
+     */
+    core::Task<void> dispatch(Request& req, Response& res, const ServiceRegistry* services,
+                              SseWriteFn sse_writer = nullptr,
+                              SseProvider sse_provider = {},
+                              std::function<core::Task<void>(std::string)> grpc_writer = nullptr,
+                              std::shared_ptr<grpc::GrpcInboundChannel> grpc_inbound = nullptr) const {
+        if (req.method() == Method::OPTIONS && req.path() == "*") {
+            res.status(StatusCode::Ok).header("Allow", "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH").text("");
+            co_return;
+        }
+
+        auto match_res = match(req);
+        Context ctx(req, res, services);
+        if (sse_writer) {
+            ctx.set_sse_writer(std::move(sse_writer));
+        } else if (sse_provider.build) {
+            ctx.set_sse_provider(sse_provider);
+        }
+        if (grpc_writer) {
+            ctx.set_grpc_writer(std::move(grpc_writer));
+        }
+        if (grpc_inbound) {
+            ctx.set_grpc_inbound(std::move(grpc_inbound));
+        }
+        co_await dispatch_matched(match_res, ctx);
+    }
+
 private:
+    struct FlatStaticSlot {
+        uint64_t hash{0};
+        const std::string* path{nullptr};
+        const StaticRouteEntry* entry{nullptr};
+    };
+
+    static uint64_t hash_path(std::string_view sv) noexcept {
+        uint64_t h = 0x9e3779b97f4a7c15ULL ^ (sv.size() * 0x517cc1b727220a95ULL);
+        for (unsigned char c : sv) {
+            h = (h ^ c) * 0x100000001b3ULL;
+        }
+        return h ^ (h >> 32);
+    }
+
+    void rebuild_flat_static() {
+        if (static_routes_.empty()) {
+            flat_static_.clear();
+            flat_static_mask_ = 0;
+            return;
+        }
+        size_t cap = 16;
+        while (cap < static_routes_.size() * 4) {
+            cap <<= 1;
+        }
+        flat_static_.assign(cap, FlatStaticSlot{});
+        flat_static_mask_ = cap - 1;
+        for (const auto& [k, v] : static_routes_) {
+            uint64_t h = hash_path(k);
+            size_t idx = static_cast<size_t>(h) & flat_static_mask_;
+            while (flat_static_[idx].entry != nullptr) {
+                idx = (idx + 1) & flat_static_mask_;
+            }
+            flat_static_[idx] = FlatStaticSlot{h, &k, &v};
+        }
+    }
+
     std::unordered_map<std::string, StaticRouteEntry, StringHash, StringEq> static_routes_;
+    std::vector<FlatStaticSlot> flat_static_;
+    size_t flat_static_mask_{0};
     std::unordered_map<std::string, WebSocketRouteEntry, StringHash, StringEq> ws_routes_;
     RadixTree tree_;
     std::vector<MiddlewareFn> global_middleware_;

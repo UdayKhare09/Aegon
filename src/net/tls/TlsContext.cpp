@@ -49,7 +49,12 @@ void keylog_callback(const SSL* ssl, const char* line) {
     if (std::strncmp(line, "SERVER_TRAFFIC_SECRET_0 ", 24) == 0) {
         const char* secret_hex = std::strrchr(line, ' ');
         if (secret_hex && *(secret_hex + 1)) {
-            stream->set_server_traffic_secret(secret_hex + 1);
+            stream->set_traffic_secret_hex(true, secret_hex + 1);
+        }
+    } else if (std::strncmp(line, "CLIENT_TRAFFIC_SECRET_0 ", 24) == 0) {
+        const char* secret_hex = std::strrchr(line, ' ');
+        if (secret_hex && *(secret_hex + 1)) {
+            stream->set_traffic_secret_hex(false, secret_hex + 1);
         }
     }
 }
@@ -71,6 +76,7 @@ TlsContext::TlsContext() {
 #endif
         );
         SSL_CTX_set_num_tickets(ctx_, 0);
+        SSL_CTX_set_mode(ctx_, SSL_MODE_RELEASE_BUFFERS | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
         SSL_CTX_set_ciphersuites(ctx_, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256");
         SSL_CTX_set_keylog_callback(ctx_, keylog_callback);
         setup_alpn();

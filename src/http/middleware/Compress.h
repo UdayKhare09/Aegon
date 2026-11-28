@@ -12,6 +12,7 @@
 #include <string_view>
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 
 namespace aegon::http::middleware {
 
@@ -200,6 +201,14 @@ inline bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
     return true;
 }
 
+inline float parse_qvalue(std::string_view qsv) noexcept {
+    while (!qsv.empty() && (qsv.front() == ' ' || qsv.front() == '\t')) qsv.remove_prefix(1);
+    float val = 0.0f;
+    auto [ptr, ec] = std::from_chars(qsv.data(), qsv.data() + qsv.size(), val);
+    (void)ptr;
+    return (ec == std::errc{}) ? val : 0.0f;
+}
+
 inline AcceptedCodings parse_accept_encoding(std::string_view v) noexcept {
     AcceptedCodings out;
     auto trim = [](std::string_view s) {
@@ -219,7 +228,7 @@ inline AcceptedCodings parse_accept_encoding(std::string_view v) noexcept {
             size_t next = params.find(';');
             std::string_view param = trim(params.substr(0, next));
             if (param.size() >= 2 && (param[0] == 'q' || param[0] == 'Q') && param[1] == '=') {
-                q = std::strtof(std::string(param.substr(2)).c_str(), nullptr);
+                q = parse_qvalue(param.substr(2));
             }
             semi = next == std::string_view::npos ? next : semi + 1 + next;
         }
@@ -265,19 +274,25 @@ inline bool deflate_decompress(std::string_view input, std::string& output, size
     return true;
 }
 
+inline bool icontains_ascii(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty()) return true;
+    if (haystack.size() < needle.size()) return false;
+    const size_t limit = haystack.size() - needle.size();
+    for (size_t i = 0; i <= limit; ++i) {
+        if (iequals_ascii(haystack.substr(i, needle.size()), needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline void merge_vary(Response& res) {
     auto current_vary_opt = res.headers().get("vary");
     if (!current_vary_opt) {
         res.header("Vary", "Accept-Encoding");
     } else {
         std::string_view current_vary = *current_vary_opt;
-        // Case-insensitive check whether Accept-Encoding is already present
-        std::string lower_vary;
-        lower_vary.reserve(current_vary.size());
-        for (char c : current_vary) {
-            lower_vary.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-        }
-        if (lower_vary.find("accept-encoding") == std::string::npos) {
+        if (!icontains_ascii(current_vary, "accept-encoding")) {
             res.set_header_owned("Vary", std::string(current_vary) + ", Accept-Encoding");
         }
     }
@@ -372,7 +387,7 @@ inline void apply_compression(Context& ctx, const CompressOptions& options) {
                 break;
         }
         if (compressed) {
-            ctx.res().body(out);
+            ctx.res().body_storage().swap(out);
         }
 
         // 6. Safely merge Vary header

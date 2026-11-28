@@ -147,7 +147,8 @@ TlsStream::TlsStream(TlsStream&& other) noexcept
     : loop_(other.loop_), client_fd_(other.client_fd_),
       ssl_(other.ssl_), io_(std::move(other.io_)),
       handshake_done_(other.handshake_done_), ktls_tx_(other.ktls_tx_), ktls_allowed_(other.ktls_allowed_),
-      server_traffic_secret_(std::move(other.server_traffic_secret_)),
+      client_secret_(other.client_secret_), server_secret_(other.server_secret_),
+      client_secret_len_(other.client_secret_len_), server_secret_len_(other.server_secret_len_),
       rx_(std::move(other.rx_)) {
     other.ssl_ = nullptr;
     other.client_fd_ = core::INVALID_OS_SOCKET;
@@ -166,7 +167,10 @@ TlsStream& TlsStream::operator=(TlsStream&& other) noexcept {
         handshake_done_ = other.handshake_done_;
         ktls_tx_ = other.ktls_tx_;
         ktls_allowed_ = other.ktls_allowed_;
-        server_traffic_secret_ = std::move(other.server_traffic_secret_);
+        client_secret_ = other.client_secret_;
+        server_secret_ = other.server_secret_;
+        client_secret_len_ = other.client_secret_len_;
+        server_secret_len_ = other.server_secret_len_;
         rx_ = std::move(other.rx_);
 
         other.ssl_ = nullptr;
@@ -176,6 +180,102 @@ TlsStream& TlsStream::operator=(TlsStream&& other) noexcept {
         }
     }
     return *this;
+}
+
+void hkdf_expand_label(const EVP_MD* md, const uint8_t* secret, size_t secret_len,
+                       const char* label, size_t label_len,
+                       uint16_t out_len, uint8_t* out) noexcept {
+    uint8_t info[64];
+    info[0] = static_cast<uint8_t>((out_len >> 8) & 0xFF);
+    info[1] = static_cast<uint8_t>(out_len & 0xFF);
+    info[2] = static_cast<uint8_t>(6 + label_len);
+    std::memcpy(info + 3, "tls13 ", 6);
+    std::memcpy(info + 9, label, label_len);
+    info[9 + label_len] = 0x00;
+    info[10 + label_len] = 0x01;
+    const size_t info_len = 11 + label_len;
+
+    uint8_t hmac_out[EVP_MAX_MD_SIZE];
+    unsigned int hmac_len = 0;
+    HMAC(md, secret, static_cast<int>(secret_len), info, info_len, hmac_out, &hmac_len);
+    std::memcpy(out, hmac_out, out_len);
+}
+
+void TlsStream::set_traffic_secret_hex(bool is_server, std::string_view hex_secret) noexcept {
+    auto hex_val = [](char c) noexcept -> uint8_t {
+        if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+        if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(c - 'A' + 10);
+        return 0;
+    };
+    const size_t nbytes = std::min<size_t>(hex_secret.size() / 2, 48);
+    auto& dst = is_server ? server_secret_ : client_secret_;
+    for (size_t i = 0; i < nbytes; ++i) {
+        dst[i] = static_cast<uint8_t>((hex_val(hex_secret[2 * i]) << 4) |
+                                      hex_val(hex_secret[2 * i + 1]));
+    }
+    if (is_server) {
+        server_secret_len_ = static_cast<uint8_t>(nbytes);
+    } else {
+        client_secret_len_ = static_cast<uint8_t>(nbytes);
+    }
+}
+
+std::unique_ptr<Tls13FastKeys> TlsStream::try_extract_tls13_fast_keys(std::string& remaining_rx) {
+    if (!handshake_done_ || !ssl_ || SSL_version(ssl_) != TLS1_3_VERSION) return nullptr;
+    if (SSL_pending(ssl_) != 0 || !io_ || !io_->tx_pending.empty()) return nullptr;
+
+    const SSL_CIPHER* cipher = SSL_get_current_cipher(ssl_);
+    if (!cipher) return nullptr;
+    const uint32_t cipher_id = SSL_CIPHER_get_id(cipher);
+
+    const EVP_MD* md = nullptr;
+    uint8_t secret_len = 0;
+    uint8_t key_len = 0;
+    if (cipher_id == 0x03001301) { // TLS_AES_128_GCM_SHA256
+        md = EVP_sha256();
+        secret_len = 32;
+        key_len = 16;
+    } else if (cipher_id == 0x03001302) { // TLS_AES_256_GCM_SHA384
+        md = EVP_sha384();
+        secret_len = 48;
+        key_len = 32;
+    } else {
+        return nullptr;
+    }
+
+    if (client_secret_len_ < secret_len || server_secret_len_ < secret_len) {
+        return nullptr;
+    }
+
+    auto k = std::make_unique<Tls13FastKeys>();
+    k->key_len = key_len;
+    k->secret_len = secret_len;
+    k->ktls_tx = ktls_tx_;
+    std::memcpy(k->rx_secret, client_secret_.data(), secret_len);
+    std::memcpy(k->tx_secret, server_secret_.data(), secret_len);
+
+    hkdf_expand_label(md, k->rx_secret, secret_len, "key", 3, key_len, k->rx_key);
+    hkdf_expand_label(md, k->rx_secret, secret_len, "iv", 2, 12, k->rx_iv);
+    hkdf_expand_label(md, k->tx_secret, secret_len, "key", 3, key_len, k->tx_key);
+    hkdf_expand_label(md, k->tx_secret, secret_len, "iv", 2, 12, k->tx_iv);
+
+    if (io_->carry_off < io_->carry.size()) {
+        remaining_rx.assign(io_->carry.data() + io_->carry_off, io_->carry.size() - io_->carry_off);
+    } else {
+        remaining_rx.clear();
+    }
+
+    OPENSSL_cleanse(client_secret_.data(), client_secret_.size());
+    OPENSSL_cleanse(server_secret_.data(), server_secret_.size());
+    client_secret_len_ = 0;
+    server_secret_len_ = 0;
+
+    SSL_free(ssl_);
+    ssl_ = nullptr;
+    io_.reset();
+    client_fd_ = core::INVALID_OS_SOCKET;
+    return k;
 }
 
 core::Task<int> TlsStream::send_direct(const void* buf, size_t len) {
@@ -208,7 +308,7 @@ core::Task<bool> TlsStream::flush_outbound() {
 }
 
 bool TlsStream::try_enable_ktls_tx() {
-    if (!ktls_allowed_ || server_traffic_secret_.empty() || client_fd_ < 0) return false;
+    if (!ktls_allowed_ || server_secret_len_ == 0 || client_fd_ < 0) return false;
 
     const char* env_disable = std::getenv("AEGON_DISABLE_KTLS");
     if (env_disable && (std::strcmp(env_disable, "1") == 0 || std::strcmp(env_disable, "true") == 0)) {
@@ -239,43 +339,12 @@ bool TlsStream::try_enable_ktls_tx() {
         return false;
     }
 
-    if (server_traffic_secret_.size() < secret_len * 2) return false;
-    uint8_t secret[64];
-    auto hex_val = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return 0;
-    };
-    for (size_t i = 0; i < secret_len; ++i) {
-        secret[i] = static_cast<uint8_t>((hex_val(server_traffic_secret_[2 * i]) << 4) |
-                                          hex_val(server_traffic_secret_[2 * i + 1]));
-    }
-
-    auto hkdf_expand_label = [md](const uint8_t* sec, size_t sec_len,
-                                  const char* label, size_t label_len,
-                                  uint16_t out_len, uint8_t* out) {
-        uint8_t info[64];
-        info[0] = static_cast<uint8_t>((out_len >> 8) & 0xFF);
-        info[1] = static_cast<uint8_t>(out_len & 0xFF);
-        info[2] = static_cast<uint8_t>(6 + label_len);
-        std::memcpy(info + 3, "tls13 ", 6);
-        std::memcpy(info + 9, label, label_len);
-        info[9 + label_len] = 0x00;
-        info[10 + label_len] = 0x01;
-        size_t info_len = 11 + label_len;
-
-        uint8_t hmac_out[EVP_MAX_MD_SIZE];
-        unsigned int hmac_len = 0;
-        HMAC(md, sec, static_cast<int>(sec_len),
-             info, info_len, hmac_out, &hmac_len);
-        std::memcpy(out, hmac_out, out_len);
-    };
+    if (server_secret_len_ < secret_len) return false;
 
     uint8_t key[32];
     uint8_t iv[12];
-    hkdf_expand_label(secret, secret_len, "key", 3, static_cast<uint16_t>(key_len), key);
-    hkdf_expand_label(secret, secret_len, "iv", 2, 12, iv);
+    hkdf_expand_label(md, server_secret_.data(), secret_len, "key", 3, static_cast<uint16_t>(key_len), key);
+    hkdf_expand_label(md, server_secret_.data(), secret_len, "iv", 2, 12, iv);
 
     // 1. Install TCP_ULP "tls" on socket
     int ulp_ret = ::setsockopt(client_fd_, 6 /* SOL_TCP */, 31 /* TCP_ULP */, "tls", sizeof("tls") - 1);
@@ -306,10 +375,8 @@ bool TlsStream::try_enable_ktls_tx() {
         }
     }
 
-    OPENSSL_cleanse(secret, sizeof(secret));
     OPENSSL_cleanse(key, sizeof(key));
     OPENSSL_cleanse(iv, sizeof(iv));
-    server_traffic_secret_.clear();
     return ktls_tx_;
 #else
     return false;

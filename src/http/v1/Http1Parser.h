@@ -104,17 +104,11 @@ public:
             }
         }
 
-        // RFC 9112 §3.2 / RFC 3986: request-target validation (no fragments, no poison %00, no CRLF)
-        if (!is_valid_request_target(full_path)) {
+        // Single-pass RFC 9112 §3.2 / RFC 3986 URI validation + '?' delimiter scan
+        size_t qmark = std::string_view::npos;
+        if (!aegon::core::simd::SimdString::parse_and_validate_uri_target(full_path, qmark)) {
             return ParseStatus::Error;
         }
-
-        // Must be ASCII without CTLs, NUL, or high bytes
-        if (!aegon::core::simd::SimdString::validate_uri_chars(full_path)) {
-            return ParseStatus::Error;
-        }
-
-        size_t qmark = aegon::core::simd::SimdString::find_char(full_path, '?');
         if (qmark != std::string_view::npos) {
             req.set_path(full_path.substr(0, qmark));
             req.set_query(full_path.substr(qmark + 1));
@@ -218,25 +212,30 @@ public:
 
             req.headers().add(name, value);
 
+            const unsigned char c0 = static_cast<unsigned char>(name[0]) | 0x20U;
             switch (name.size()) {
                 case 4:
-                    if (iequals(name, "Host")) {
-                        if (has_host) {
-                            return ParseStatus::Error; // Multiple Host headers forbidden (RFC 9112 §3.2)
-                        }
-                        has_host = true;
-                        if (value.empty()) {
-                            return ParseStatus::Error; // Empty Host header forbidden
-                        }
-                        for (char c : value) {
-                            if (c == '@' || c == '/' || c == ',' || c == ' ' || c == '\t') {
-                                return ParseStatus::Error;
+                    if (c0 == 'h') {
+                        uint32_t w = 0;
+                        std::memcpy(&w, name.data(), 4);
+                        if ((w | 0x20202020U) == 0x74736f68U) { // "host" little-endian
+                            if (has_host) {
+                                return ParseStatus::Error; // Multiple Host headers forbidden (RFC 9112 §3.2)
+                            }
+                            has_host = true;
+                            if (value.empty()) {
+                                return ParseStatus::Error; // Empty Host header forbidden
+                            }
+                            for (char c : value) {
+                                if (c == '@' || c == '/' || c == ',' || c == ' ' || c == '\t') {
+                                    return ParseStatus::Error;
+                                }
                             }
                         }
                     }
                     break;
                 case 6:
-                    if (iequals(name, "Expect")) {
+                    if (c0 == 'e' && iequals(name, "Expect")) {
                         if (iequals(value, "100-continue")) {
                             req.set_expect_continue(true);
                         } else {
@@ -245,21 +244,21 @@ public:
                     }
                     break;
                 case 7:
-                    if (iequals(name, "Upgrade")) {
+                    if (c0 == 'u' && iequals(name, "Upgrade")) {
                         if (iequals(value, "h2c")) {
                             req.set_upgrade_h2c(true);
-                        } else {
-                            std::string lower_val;
-                            lower_val.reserve(value.size());
-                            for (char ch : value) lower_val.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-                            if (lower_val.find("websocket") != std::string::npos) {
-                                req.set_websocket_upgrade(true);
+                        } else if (value.size() >= 9) {
+                            for (size_t wi = 0; wi + 9 <= value.size(); ++wi) {
+                                if (iequals(value.substr(wi, 9), "websocket")) {
+                                    req.set_websocket_upgrade(true);
+                                    break;
+                                }
                             }
                         }
                     }
                     break;
                 case 14:
-                    if (iequals(name, "Content-Length")) {
+                    if (c0 == 'c' && iequals(name, "Content-Length")) {
                         if (has_content_length) {
                             return ParseStatus::Error; // Duplicate Content-Length forbidden
                         }
@@ -275,7 +274,7 @@ public:
                     }
                     break;
                 case 17:
-                    if (iequals(name, "Transfer-Encoding")) {
+                    if (c0 == 't' && iequals(name, "Transfer-Encoding")) {
                         if (has_transfer_encoding) {
                             // Duplicate Transfer-Encoding header -> RFC 9112 ambiguous -> 400
                             return ParseStatus::Error;
@@ -323,7 +322,7 @@ public:
                         } else {
                             return ParseStatus::NotImplemented;
                         }
-                    } else if (iequals(name, "Sec-WebSocket-Key")) {
+                    } else if (c0 == 's' && iequals(name, "Sec-WebSocket-Key")) {
                         req.set_sec_websocket_key(value);
                     }
                     break;

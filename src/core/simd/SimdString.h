@@ -573,6 +573,104 @@ public:
         return true;
     }
 
+    static constexpr auto URI_TARGET_CLASS = []() consteval {
+        std::array<uint8_t, 256> t{};
+        t.fill(3); // invalid
+        for (int i = 0x21; i <= 0x7E; ++i) {
+            t[static_cast<size_t>(i)] = 0; // valid ordinary URI char
+        }
+        t[static_cast<size_t>('?')] = 1;
+        t[static_cast<size_t>('%')] = 2;
+        t[static_cast<size_t>('#')] = 3; // fragment prohibited
+        return t;
+    }();
+
+    /**
+     * @brief Single-pass request-target validation and query delimiter scan.
+     * Enforces RFC 9112/3986 (0x21..0x7E, no '#', no %00/%0d/%0a) and finds first '?'.
+     */
+    static inline bool parse_and_validate_uri_target(std::string_view sv, size_t& qmark_out) noexcept {
+        qmark_out = std::string_view::npos;
+        const size_t len = sv.size();
+        if (len == 0) return false;
+        const char* ptr = sv.data();
+        size_t i = 0;
+
+#if defined(__AVX512VL__) && defined(__AVX512BW__)
+        if (len >= 64) {
+            const __m512i low = _mm512_set1_epi8(0x20);
+            const __m512i high = _mm512_set1_epi8(0x7F);
+            const __m512i hash_ch = _mm512_set1_epi8('#');
+            const __m512i pct_ch = _mm512_set1_epi8('%');
+            const __m512i q_ch = _mm512_set1_epi8('?');
+            for (; i + 64 <= len; i += 64) {
+                __m512i chunk = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(ptr + i));
+                uint64_t ok = _mm512_cmpgt_epi8_mask(chunk, low) & _mm512_cmplt_epi8_mask(chunk, high);
+                uint64_t bad_hash = _mm512_cmpeq_epi8_mask(chunk, hash_ch);
+                if (ok != ~0ULL || bad_hash != 0) return false;
+                if (qmark_out == std::string_view::npos) {
+                    uint64_t qm = _mm512_cmpeq_epi8_mask(chunk, q_ch);
+                    if (qm != 0) qmark_out = i + std::countr_zero(qm);
+                }
+                uint64_t pm = _mm512_cmpeq_epi8_mask(chunk, pct_ch);
+                while (pm != 0) {
+                    size_t pos = i + std::countr_zero(pm);
+                    if (pos + 2 < len && ptr[pos + 1] == '0') {
+                        char h2 = ptr[pos + 2];
+                        if (h2 == '0' || h2 == 'd' || h2 == 'D' || h2 == 'a' || h2 == 'A') return false;
+                    }
+                    pm &= (pm - 1);
+                }
+            }
+        }
+#elif defined(__AVX2__)
+        if (len >= 32) {
+            const __m256i low = _mm256_set1_epi8(0x20);
+            const __m256i high = _mm256_set1_epi8(0x7F);
+            const __m256i hash_ch = _mm256_set1_epi8('#');
+            const __m256i pct_ch = _mm256_set1_epi8('%');
+            const __m256i q_ch = _mm256_set1_epi8('?');
+            for (; i + 32 <= len; i += 32) {
+                __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + i));
+                __m256i valid = _mm256_and_si256(_mm256_cmpgt_epi8(chunk, low), _mm256_cmpgt_epi8(high, chunk));
+                uint32_t bad_hash = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, hash_ch)));
+                if (static_cast<uint32_t>(_mm256_movemask_epi8(valid)) != 0xFFFFFFFFU || bad_hash != 0) {
+                    return false;
+                }
+                if (qmark_out == std::string_view::npos) {
+                    uint32_t qm = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, q_ch)));
+                    if (qm != 0) qmark_out = i + std::countr_zero(qm);
+                }
+                uint32_t pm = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, pct_ch)));
+                while (pm != 0) {
+                    size_t pos = i + std::countr_zero(pm);
+                    if (pos + 2 < len && ptr[pos + 1] == '0') {
+                        char h2 = ptr[pos + 2];
+                        if (h2 == '0' || h2 == 'd' || h2 == 'D' || h2 == 'a' || h2 == 'A') return false;
+                    }
+                    pm &= (pm - 1);
+                }
+            }
+        }
+#endif
+
+        for (; i < len; ++i) {
+            const uint8_t cls = URI_TARGET_CLASS[static_cast<uint8_t>(ptr[i])];
+            if (cls == 0) [[likely]] continue;
+            if (cls == 1) {
+                if (qmark_out == std::string_view::npos) qmark_out = i;
+            } else if (cls == 2) {
+                if (i + 2 < len && ptr[i + 1] == '0') {
+                    char h2 = ptr[i + 2];
+                    if (h2 == '0' || h2 == 'd' || h2 == 'D' || h2 == 'a' || h2 == 'A') return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * @brief Validate request URI characters: must be printable ASCII without CTLs, space, or DEL (0x21..0x7E).
      */

@@ -30,7 +30,7 @@ struct HeaderEntry {
  */
 class HeaderMap {
 public:
-    static constexpr size_t INLINE_CAPACITY = 32;
+    static constexpr size_t INLINE_CAPACITY = 8;
 
     enum Flags : uint8_t {
         FLAG_NONE              = 0,
@@ -81,18 +81,25 @@ public:
     }
 
     [[nodiscard]] std::optional<std::string_view> get(std::string_view name) const noexcept {
-        if (name.size() == 14 && iequals(name, "Content-Length") && !has_content_length()) return std::nullopt;
-        if (name.size() == 4 && iequals(name, "Date") && !has_date()) return std::nullopt;
-        if (name.size() == 17 && iequals(name, "Transfer-Encoding") && !has_transfer_encoding()) return std::nullopt;
-        if (name.size() == 12 && iequals(name, "Content-Type") && !has_content_type()) return std::nullopt;
+        if (name.empty()) return std::nullopt;
+        const unsigned char c0 = static_cast<unsigned char>(name[0]) | 0x20U;
+        if (name.size() == 14 && c0 == 'c' && iequals(name, "Content-Length") && !has_content_length()) return std::nullopt;
+        if (name.size() == 4 && c0 == 'd' && iequals(name, "Date") && !has_date()) return std::nullopt;
+        if (name.size() == 17 && c0 == 't' && iequals(name, "Transfer-Encoding") && !has_transfer_encoding()) return std::nullopt;
+        if (name.size() == 12 && c0 == 'c' && iequals(name, "Content-Type") && !has_content_type()) return std::nullopt;
 
         for (size_t i = 0; i < size_; ++i) {
-            if (iequals(inline_headers_[i].name, name)) {
-                return inline_headers_[i].value;
+            const auto& h = inline_headers_[i];
+            if (h.name.size() == name.size() &&
+                (((static_cast<unsigned char>(h.name[0]) ^ static_cast<unsigned char>(name[0])) & 0xDFU) == 0) &&
+                iequals(h.name, name)) {
+                return h.value;
             }
         }
         for (const auto& h : heap_headers_) {
-            if (iequals(h.name, name)) {
+            if (h.name.size() == name.size() &&
+                (((static_cast<unsigned char>(h.name[0]) ^ static_cast<unsigned char>(name[0])) & 0xDFU) == 0) &&
+                iequals(h.name, name)) {
                 return h.value;
             }
         }
@@ -100,10 +107,12 @@ public:
     }
 
     [[nodiscard]] bool contains(std::string_view name) const noexcept {
-        if (name.size() == 14 && iequals(name, "Content-Length")) return has_content_length();
-        if (name.size() == 4 && iequals(name, "Date")) return has_date();
-        if (name.size() == 17 && iequals(name, "Transfer-Encoding")) return has_transfer_encoding();
-        if (name.size() == 12 && iequals(name, "Content-Type")) return has_content_type();
+        if (name.empty()) return false;
+        const unsigned char c0 = static_cast<unsigned char>(name[0]) | 0x20U;
+        if (name.size() == 14 && c0 == 'c' && iequals(name, "Content-Length")) return has_content_length();
+        if (name.size() == 4 && c0 == 'd' && iequals(name, "Date")) return has_date();
+        if (name.size() == 17 && c0 == 't' && iequals(name, "Transfer-Encoding")) return has_transfer_encoding();
+        if (name.size() == 12 && c0 == 'c' && iequals(name, "Content-Type")) return has_content_type();
         return get(name).has_value();
     }
 
@@ -190,15 +199,33 @@ public:
     [[nodiscard]] ConstIterator begin() const noexcept { return ConstIterator{*this, 0}; }
     [[nodiscard]] ConstIterator end() const noexcept { return ConstIterator{*this, size()}; }
 
+    void rebase_views(const char* old_base, size_t old_len, const char* new_base) noexcept {
+        auto fix = [&](std::string_view& sv) noexcept {
+            if (!sv.empty() && sv.data() >= old_base && sv.data() < old_base + old_len) {
+                sv = std::string_view(new_base + (sv.data() - old_base), sv.size());
+            }
+        };
+        for (size_t i = 0; i < size_; ++i) {
+            fix(inline_headers_[i].name);
+            fix(inline_headers_[i].value);
+        }
+        for (auto& h : heap_headers_) {
+            fix(h.name);
+            fix(h.value);
+        }
+    }
+
 private:
     void update_flags(std::string_view name) noexcept {
-        if (name.size() == 14 && iequals(name, "Content-Length")) {
+        if (name.empty()) return;
+        const unsigned char c0 = static_cast<unsigned char>(name[0]) | 0x20U;
+        if (name.size() == 14 && c0 == 'c' && iequals(name, "Content-Length")) {
             flags_ |= FLAG_CONTENT_LENGTH;
-        } else if (name.size() == 12 && iequals(name, "Content-Type")) {
+        } else if (name.size() == 12 && c0 == 'c' && iequals(name, "Content-Type")) {
             flags_ |= FLAG_CONTENT_TYPE;
-        } else if (name.size() == 4 && iequals(name, "Date")) {
+        } else if (name.size() == 4 && c0 == 'd' && iequals(name, "Date")) {
             flags_ |= FLAG_DATE;
-        } else if (name.size() == 17 && iequals(name, "Transfer-Encoding")) {
+        } else if (name.size() == 17 && c0 == 't' && iequals(name, "Transfer-Encoding")) {
             flags_ |= FLAG_TRANSFER_ENCODING;
         }
     }

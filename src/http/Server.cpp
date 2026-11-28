@@ -1,9 +1,11 @@
 #include "http/Server.h"
 #include "net/tcp/TcpListener.h"
 #include "net/SocketOptions.h"
+#include "http/v1/FastH1Conn.h"
 #include "http/v1/Http1Connection.h"
 #include "http/v2/Http2Connection.h"
 #include "http/v2/Http2Frame.h"
+#include "http/websocket/WebSocketConnection.h"
 #include "net/tls/TlsContext.h"
 #include "net/tls/TlsStream.h"
 #include "http/v3/Http3Server.h"
@@ -241,8 +243,17 @@ core::Task<void> Server::handle_http2_upgrade(core::EventLoop& loop, core::os_so
     co_await run_h2_loop(loop, client_fd, h2, std::move(initial_data), std::move(existing_stream));
 }
 
+core::Task<void> Server::handle_http2_upgrade_raw(core::EventLoop& loop, core::os_socket_t client_fd,
+                                                  Request req, std::string raw_req, std::string http2_settings,
+                                                  std::string initial_data) {
+    (void)raw_req;
+    co_await handle_http2_upgrade(loop, client_fd, std::move(req), std::move(http2_settings),
+                                  std::move(initial_data), std::nullopt);
+}
+
 core::Task<void> Server::handle_tls_connection(core::EventLoop& loop, core::os_socket_t client_fd,
-                                           Protocol protocols, std::string_view h1_alt_svc, std::string_view h2_alt_svc) {
+                                           Protocol protocols, std::string_view h1_alt_svc, std::string_view h2_alt_svc,
+                                           v1::FastH1ConnList& fast_conns) {
     net::tls::TlsStream tls_stream(loop, client_fd, tls_ctx_->native_handle());
     tls_stream.allow_ktls(config_.ktls);
     tls_stream.set_alpn_wire(alpn_for_protocols(protocols));
@@ -293,6 +304,15 @@ core::Task<void> Server::handle_tls_connection(core::EventLoop& loop, core::os_s
             // Listener requires HTTP/2 (ALPN "h2") with no HTTP/1.1 fallback.
             (void)(co_await loop.engine().close(client_fd));
             co_return;
+        }
+        if (loop.engine().supports_raw_multishot()) {
+            std::string remaining_rx;
+            if (auto fast_keys = tls_stream.try_extract_tls13_fast_keys(remaining_rx)) {
+                auto* conn = v1::FastH1Conn::create_tls(loop, client_fd, router_, services_.get(), config_,
+                                                        h1_alt_svc, std::move(fast_keys), fast_conns);
+                conn->start_tls(std::move(remaining_rx));
+                co_return;
+            }
         }
         std::unique_ptr<v1::Http1Connection> h1;
         if (!tls_http1_pool.empty()) {
@@ -349,10 +369,12 @@ core::Task<void> Server::handle_connection(core::EventLoop& loop, core::os_socke
 
 
 core::Task<void> Server::accept_loop(core::EventLoop& loop, core::os_socket_t listen_fd,
-                                     Protocol protocols, std::string h1_alt_svc, std::string h2_alt_svc) {
+                                     Protocol protocols, std::string h1_alt_svc, std::string h2_alt_svc,
+                                     v1::FastH1ConnList& fast_conns, const v1::FastH1Callbacks& fast_cbs) {
     const bool is_tls_tcp = has_protocol(protocols, Protocol::H1Tls | Protocol::H2);
     const bool allow_h1   = has_protocol(protocols, Protocol::H1);
     const bool allow_h2c  = has_protocol(protocols, Protocol::H2c);
+    const bool use_fast_h1 = !is_tls_tcp && allow_h1 && loop.engine().supports_raw_multishot();
     while (running_) {
         auto stream = loop.engine().accept_multishot(listen_fd);
         while (running_) {
@@ -371,7 +393,11 @@ core::Task<void> Server::accept_loop(core::EventLoop& loop, core::os_socket_t li
                 break;
             }
             if (is_tls_tcp) {
-                loop.spawn(handle_tls_connection(loop, accept_res.fd, protocols, h1_alt_svc, h2_alt_svc));
+                loop.spawn(handle_tls_connection(loop, accept_res.fd, protocols, h1_alt_svc, h2_alt_svc, fast_conns));
+            } else if (use_fast_h1) {
+                auto* conn = v1::FastH1Conn::create(loop, accept_res.fd, router_, services_.get(), config_,
+                                                    &fast_cbs, h1_alt_svc, allow_h2c, fast_conns);
+                conn->start();
             } else if (allow_h1) {
                 loop.spawn(handle_connection(loop, accept_res.fd, allow_h2c, h1_alt_svc));
             } else {
@@ -428,8 +454,36 @@ void Server::run_event_loop(const std::vector<ListenerConfig>& active_listeners,
         }
     } loop_guard{*this, &loop};
 
+    v1::FastH1ConnList fast_conns;
+    v1::FastH1Callbacks fast_cbs{
+        .server = this,
+        .on_h2_direct = [](Server* srv, core::EventLoop& l, core::os_socket_t fd, std::string init_data) {
+            l.spawn(srv->handle_http2_connection(l, fd, std::move(init_data), std::nullopt));
+        },
+        .on_h2_upgrade = [](Server* srv, core::EventLoop& l, core::os_socket_t fd,
+                            Request req, std::string raw_req, std::string settings, std::string trailing) {
+            l.spawn(srv->handle_http2_upgrade_raw(l, fd, std::move(req), std::move(raw_req),
+                                                  std::move(settings), std::move(trailing)));
+        },
+        .on_websocket = [](Server*, core::EventLoop& l, core::os_socket_t fd, std::string path,
+                           const Router::WebSocketRouteEntry* ws_entry, std::string trailing,
+                           const ServerConfig* cfg) {
+            auto run_ws = [](core::EventLoop& loop_ref, core::os_socket_t sock, std::string ws_path,
+                             const Router::WebSocketRouteEntry* entry, std::string init,
+                             const ServerConfig* config_ptr) -> core::Task<void> {
+                auto stream = loop_ref.engine().recv_multishot_stream(sock, loop_ref.buffer_pool().bgid());
+                websocket::WebSocketConnection ws_conn(loop_ref, sock, std::move(ws_path),
+                                                      entry->handler, entry->echo_handler,
+                                                      config_ptr->websocket);
+                co_await ws_conn.run(std::move(stream), std::move(init));
+            };
+            l.spawn(run_ws(l, fd, std::move(path), ws_entry, std::move(trailing), cfg));
+        },
+    };
+
     for (auto& al : thread_listeners) {
-        loop.spawn(accept_loop(loop, al.fd, al.protocols, std::move(al.h1_alt_svc), std::move(al.h2_alt_svc)));
+        loop.spawn(accept_loop(loop, al.fd, al.protocols, std::move(al.h1_alt_svc), std::move(al.h2_alt_svc),
+                               fast_conns, fast_cbs));
     }
 
     if (spawn_background) {
@@ -454,6 +508,7 @@ void Server::run_event_loop(const std::vector<ListenerConfig>& active_listeners,
 
     loop.run();
 
+    fast_conns.close_all();
     for (auto& h3 : local_h3_servers) {
         if (h3) h3->stop();
     }
