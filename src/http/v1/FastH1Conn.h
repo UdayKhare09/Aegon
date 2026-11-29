@@ -124,12 +124,38 @@ private:
     void trim_accum(size_t consumed) noexcept;
 
     void process_tls_bytes(std::string_view slice, int bid) noexcept;
+    bool apply_tls_key_update(uint8_t update_req) noexcept;
     bool encrypt_tls_payload(std::string_view plain, std::string& out, uint8_t record_type = 0x17) noexcept;
     void process_buffer(std::string_view slice, int bid) noexcept;
     void process_accumulated() noexcept;
+    void retain_unparsed(bool using_accum, std::string_view data, size_t off) noexcept;
+    void maybe_add_alt_svc(Response& res) const noexcept;
+    void begin_handoff(std::unique_ptr<PendingHandoff> h, std::string_view upgrade_resp) noexcept;
+    bool try_h2c_direct_handoff(std::string_view data, int bid, bool& buffer_held) noexcept;
+    bool try_h2c_upgrade_handoff(std::string_view data, std::string_view unparsed,
+                                 size_t off, size_t bytes_consumed,
+                                 int bid, bool& buffer_held) noexcept;
+    bool try_ws_upgrade_handoff(std::string_view data, size_t off, size_t bytes_consumed,
+                                int bid, bool& buffer_held, bool& keep_alive) noexcept;
+    bool dispatch_sync_result(bool using_accum, std::string_view data,
+                              size_t& off, size_t bytes_consumed,
+                              int bid, bool& buffer_held, bool& keep_alive) noexcept;
+    void dispatch_async_request(const Router::MatchResult& match_res, bool using_accum,
+                                std::string_view data, std::string_view unparsed,
+                                size_t off, size_t bytes_consumed) noexcept;
     void flush_or_schedule(bool keep_alive) noexcept;
     void finish_handoff() noexcept;
 
+    static void dispatch_handoff(PendingHandoff& h,
+                                 const FastH1Callbacks* cbs,
+                                 core::EventLoop* loop,
+                                 core::os_socket_t fd,
+                                 const ServerConfig* cfg) noexcept;
+    static core::Task<void> run_async_handoff_flush(std::unique_ptr<PendingHandoff> h,
+                                                    const FastH1Callbacks* cbs,
+                                                    core::EventLoop* loop,
+                                                    core::os_socket_t fd,
+                                                    const ServerConfig* cfg);
     static core::Task<void> run_async_request(FastH1Conn* conn,
                                               Router::MatchResult match,
                                               AsyncReqSlot* slot);

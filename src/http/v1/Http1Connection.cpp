@@ -133,6 +133,39 @@ std::optional<Response> Http1Connection::validate_websocket_upgrade(const Reques
     return std::nullopt;
 }
 
+bool Http1Connection::prepare_websocket_upgrade(const Router& router,
+                                                const Request& req,
+                                                std::optional<Response>& refuse_out,
+                                                const Router::WebSocketRouteEntry*& ws_entry_out,
+                                                std::string_view& key_out) {
+    ws_entry_out = nullptr;
+    key_out = {};
+    if (auto ver_res = validate_websocket_upgrade(req)) {
+        refuse_out = std::move(ver_res);
+        return false;
+    }
+    ws_entry_out = router.find_ws(req.path());
+    if (!ws_entry_out) {
+        Response not_found;
+        not_found.status(StatusCode::NotFound).text("WebSocket endpoint not found");
+        refuse_out = std::move(not_found);
+        return false;
+    }
+    key_out = req.sec_websocket_key();
+    if (key_out.empty()) {
+        if (auto k = req.headers().get("Sec-WebSocket-Key")) {
+            key_out = *k;
+        }
+    }
+    if (key_out.empty()) {
+        Response bad_res;
+        bad_res.status(StatusCode::BadRequest).text("Missing Sec-WebSocket-Key");
+        refuse_out = std::move(bad_res);
+        return false;
+    }
+    return true;
+}
+
 core::Task<bool> Http1Connection::stream_file(core::EventLoop& loop, core::os_socket_t client_fd,
                                               const std::string& file_path, size_t file_size,
                                               std::shared_ptr<storage::File> file_handle) {
@@ -339,24 +372,7 @@ core::Task<void> Http1Connection::run(H2DirectCallback on_h2_direct,
                 std::optional<Response> refuse;
                 const Router::WebSocketRouteEntry* ws_entry = nullptr;
                 std::string_view key;
-                if (auto ver_res = validate_websocket_upgrade(req_)) {
-                    refuse = std::move(ver_res);
-                } else if (!(ws_entry = router_->find_ws(req_.path()))) {
-                    Response not_found;
-                    not_found.status(StatusCode::NotFound).text("WebSocket endpoint not found");
-                    refuse = std::move(not_found);
-                } else {
-                    key = req_.sec_websocket_key();
-                    if (key.empty()) {
-                        if (auto k = req_.headers().get("Sec-WebSocket-Key")) key = *k;
-                    }
-                    if (key.empty()) {
-                        Response bad_res;
-                        bad_res.status(StatusCode::BadRequest).text("Missing Sec-WebSocket-Key");
-                        refuse = std::move(bad_res);
-                    }
-                }
-                if (refuse) {
+                if (!prepare_websocket_upgrade(*router_, req_, refuse, ws_entry, key)) {
                     Http1Serializer::append_response(*refuse, resp_batch_);
                     keep_alive = false;
                     break;

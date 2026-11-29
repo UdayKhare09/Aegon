@@ -68,6 +68,7 @@ aegon_add_test(http_client)
 aegon_add_test(service_registry)
 aegon_add_test(websocket)
 aegon_add_test(forms)
+aegon_add_test(fast_h1 aegon_http aegon_core Aegon::Ext::OpenSSL_SSL Aegon::Ext::OpenSSL_Crypto)
 aegon_add_test(config aegon_config)
 
 # Data, Redis & ORM

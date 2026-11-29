@@ -95,6 +95,16 @@ public:
     static std::optional<Response> validate_websocket_upgrade(const Request& req);
 
     /**
+     * @brief Validates WebSocket version, route lookup, and Sec-WebSocket-Key.
+     * Returns true on success (setting ws_entry_out and key_out); false sets refuse_out.
+     */
+    static bool prepare_websocket_upgrade(const Router& router,
+                                          const Request& req,
+                                          std::optional<Response>& refuse_out,
+                                          const Router::WebSocketRouteEntry*& ws_entry_out,
+                                          std::string_view& key_out);
+
+    /**
      * @brief Streams file using kernel zero-copy or asynchronous persistent storage engine.
      */
     static core::Task<bool> stream_file(core::EventLoop& loop, core::os_socket_t client_fd,

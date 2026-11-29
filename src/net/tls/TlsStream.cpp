@@ -224,6 +224,9 @@ void TlsStream::set_traffic_secret_hex(bool is_server, std::string_view hex_secr
 std::unique_ptr<Tls13FastKeys> TlsStream::try_extract_tls13_fast_keys(std::string& remaining_rx) {
     if (!handshake_done_ || !ssl_ || SSL_version(ssl_) != TLS1_3_VERSION) return nullptr;
     if (SSL_pending(ssl_) != 0 || !io_ || !io_->tx_pending.empty()) return nullptr;
+    // Key extraction resets rx_seq/tx_seq to 0; skip if OpenSSL may send post-handshake tickets.
+    SSL_CTX* sctx = SSL_get_SSL_CTX(ssl_);
+    if (!sctx || SSL_CTX_get_num_tickets(sctx) != 0) return nullptr;
 
     const SSL_CIPHER* cipher = SSL_get_current_cipher(ssl_);
     if (!cipher) return nullptr;

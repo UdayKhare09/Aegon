@@ -97,16 +97,22 @@ inline size_t compute_header_wire_size(const Response& res, std::string_view sli
     return sz;
 }
 
-} // namespace
-
-void Http1Serializer::append_headers(const Response& res, std::string& out) {
-    char tmp_status[96];
-    size_t tmp_len = 0;
+inline std::pair<std::string_view, std::string_view> resolve_response_meta(
+    const Response& res, char* tmp_status, size_t& tmp_len) noexcept {
     const std::string_view sline = status_line_sv(res.status(), tmp_status, tmp_len);
     const std::string_view date_hdr =
         (!res.headers().has_date() && static_cast<uint16_t>(res.status()) >= 200)
             ? get_http_date_header()
             : std::string_view{};
+    return {sline, date_hdr};
+}
+
+} // namespace
+
+void Http1Serializer::append_headers(const Response& res, std::string& out) {
+    char tmp_status[96];
+    size_t tmp_len = 0;
+    const auto [sline, date_hdr] = resolve_response_meta(res, tmp_status, tmp_len);
 
     const size_t max_hdr_sz = compute_header_wire_size(res, sline, date_hdr);
     if (max_hdr_sz <= 2048) [[likely]] {
@@ -116,23 +122,18 @@ void Http1Serializer::append_headers(const Response& res, std::string& out) {
         return;
     }
 
-    if (out.capacity() - out.size() < max_hdr_sz) [[unlikely]] {
-        out.reserve(out.size() + max_hdr_sz);
-    }
-    std::string dyn(max_hdr_sz, '\0');
-    char* end = serialize_headers_to_buf(res, sline, date_hdr, dyn.data());
-    out.append(dyn.data(), static_cast<size_t>(end - dyn.data()));
+    const size_t old = out.size();
+    out.resize(old + max_hdr_sz);
+    char* dst = out.data() + old;
+    char* end = serialize_headers_to_buf(res, sline, date_hdr, dst);
+    out.resize(old + static_cast<size_t>(end - dst));
 }
 
 void Http1Serializer::append_response(const Response& res, std::string& out) {
     if (!res.is_chunked() && !res.has_file()) [[likely]] {
         char tmp_status[96];
         size_t tmp_len = 0;
-        const std::string_view sline = status_line_sv(res.status(), tmp_status, tmp_len);
-        const std::string_view date_hdr =
-            (!res.headers().has_date() && static_cast<uint16_t>(res.status()) >= 200)
-                ? get_http_date_header()
-                : std::string_view{};
+        const auto [sline, date_hdr] = resolve_response_meta(res, tmp_status, tmp_len);
         const std::string_view body = res.body();
         const size_t max_hdr_sz = compute_header_wire_size(res, sline, date_hdr);
 

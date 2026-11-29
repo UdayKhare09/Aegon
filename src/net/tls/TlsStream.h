@@ -4,6 +4,7 @@
 #include "core/OsSocket.h"
 #include "core/Task.h"
 #include "net/tls/TlsContext.h"
+#include <openssl/crypto.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <array>
@@ -33,6 +34,15 @@ struct Tls13FastKeys {
     uint8_t secret_len{0};  // 32 (SHA-256) or 48 (SHA-384)
     bool ktls_tx{false};
     std::string rx_cipher_accum{};
+
+    ~Tls13FastKeys() noexcept {
+        OPENSSL_cleanse(rx_key, sizeof(rx_key));
+        OPENSSL_cleanse(tx_key, sizeof(tx_key));
+        OPENSSL_cleanse(rx_iv, sizeof(rx_iv));
+        OPENSSL_cleanse(tx_iv, sizeof(tx_iv));
+        OPENSSL_cleanse(rx_secret, sizeof(rx_secret));
+        OPENSSL_cleanse(tx_secret, sizeof(tx_secret));
+    }
 };
 
 void hkdf_expand_label(const EVP_MD* md, const uint8_t* secret, size_t secret_len,
