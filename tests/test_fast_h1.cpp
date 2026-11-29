@@ -187,6 +187,14 @@ void test_fast_h1_plaintext_pipeline_async_and_ws() {
         ctx.res().text("delayed");
         co_return;
     });
+    router.get("/async-sync", [](Context& ctx) -> aegon::core::Task<void> {
+        ctx.res().text("immediate-async");
+        co_return;
+    });
+    router.get("/async-throw", [](Context&) -> aegon::core::Task<void> {
+        throw std::runtime_error("boom");
+        co_return;
+    });
     router.ws("/ws");
 
     Server server(std::move(router));
@@ -218,6 +226,19 @@ void test_fast_h1_plaintext_pipeline_async_and_ws() {
         std::string all = recv_until_eof(fd);
         ::close(fd);
         assert(all.find("sync") != std::string::npos);
+    }
+
+    // Test 1c: Async handler completing synchronously + async handler exception boundary
+    {
+        int fd = connect_tcp(PORT);
+        send_all_blocking(fd,
+            "GET /async-sync HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            "GET /async-throw HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        std::string all = recv_until_eof(fd);
+        ::close(fd);
+        assert(all.find("immediate-async") != std::string::npos);
+        assert(all.find("500 Internal Server Error") != std::string::npos);
+        assert(all.find("boom") != std::string::npos);
     }
 
     // Test 2: WebSocket upgrade validation refusal + successful 101 echo
@@ -307,6 +328,53 @@ void test_fast_h1_tls13_key_update() {
     server_thread.join();
 }
 
+void test_fast_h1_middleware_and_error_fallback() {
+    std::cout << "[TEST 6] FastH1Conn direct dispatch_matched (middleware + custom error/404)...\n";
+    constexpr uint16_t PORT = 19923;
+    Router router;
+    router.use([](Context& ctx, Next next) -> aegon::core::Task<void> {
+        ctx.res().header("X-MW", "applied");
+        co_await next(ctx);
+    });
+    router.get("/ok", [](Context& ctx) {
+        ctx.res().text("mw-ok");
+    });
+    router.get("/delay-mw", [](Context& ctx) -> aegon::core::Task<void> {
+        co_await aegon::core::EventLoop::current()->engine().timeout(1'000'000ULL);
+        ctx.res().text("mw-delayed");
+    });
+    router.get("/err", [](Context&) -> aegon::core::Task<void> {
+        throw std::runtime_error("mw-err");
+        co_return;
+    });
+    router.set_error_handler([](Context&, std::exception_ptr) -> aegon::core::Task<void> {
+        throw std::runtime_error("err-handler-threw");
+        co_return;
+    });
+
+    Server server(std::move(router));
+    server.listen(PORT, "127.0.0.1", Protocol::H1);
+    std::thread server_thread([&]() { server.run(); });
+
+    int fd = connect_tcp(PORT);
+    send_all_blocking(fd,
+        "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        "GET /delay-mw HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        "GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        "GET /err HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    std::string all = recv_until_eof(fd);
+    ::close(fd);
+
+    assert(all.find("X-MW: applied") != std::string::npos);
+    assert(all.find("mw-ok") != std::string::npos);
+    assert(all.find("mw-delayed") != std::string::npos);
+    assert(all.find("404 Not Found") != std::string::npos);
+    assert(all.find("err-handler-threw") != std::string::npos);
+
+    server.stop();
+    server_thread.join();
+}
+
 } // namespace
 
 int main() {
@@ -315,6 +383,7 @@ int main() {
     test_ticket_guard();
     test_fast_h1_plaintext_pipeline_async_and_ws();
     test_fast_h1_tls13_key_update();
+    test_fast_h1_middleware_and_error_fallback();
     std::cout << "ALL test_fast_h1 tests PASSED.\n";
     return 0;
 }

@@ -54,8 +54,11 @@ public:
     // Get current thread's active EventLoop (only valid during run())
     static EventLoop* current() noexcept;
 
+    using RootCompleteFn = detail::RootCompleteFn;
+
     // Spawn a root coroutine Task onto the event loop
     void spawn(Task<void> task);
+    void spawn(Task<void> task, RootCompleteFn on_complete, void* complete_ctx = nullptr);
 
     // Thread-safe: enqueue fn to run on this event loop as soon as possible.
     void post(std::function<void()> fn);

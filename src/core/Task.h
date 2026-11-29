@@ -19,6 +19,7 @@ class [[nodiscard]] Task;
 namespace detail {
 
 struct TaskPromiseBase;
+using RootCompleteFn = void (*)(void* ctx, std::exception_ptr ex) noexcept;
 
 // Intrusive list of an event loop's live root tasks (see EventLoop::spawn). Insert and
 // unlink are O(1); the list is only walked when the loop is torn down.
@@ -121,6 +122,8 @@ struct TaskPromiseBase {
     TaskPromiseBase* root_prev_{nullptr};
     TaskPromiseBase* root_next_{nullptr};
     std::coroutine_handle<> root_handle_{nullptr};
+    RootCompleteFn root_on_complete_{nullptr};
+    void* root_complete_ctx_{nullptr};
 
     [[nodiscard]] auto initial_suspend() noexcept {
         return std::suspend_always{};
@@ -138,6 +141,14 @@ struct TaskPromiseBase {
             }
             if (p.root_list_) {
                 p.root_list_->unlink(&p);
+                if (p.root_on_complete_) {
+                    auto fn = p.root_on_complete_;
+                    auto* ctx = p.root_complete_ctx_;
+                    auto ex = std::move(p.exception_);
+                    h.destroy();
+                    fn(ctx, std::move(ex));
+                    return std::noop_coroutine();
+                }
                 report_root_exception(p.exception_);
                 h.destroy();
             }

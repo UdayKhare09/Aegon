@@ -113,6 +113,8 @@ struct AsyncReqSlot {
     Response res;
     Context ctx;
     std::string owned_buf;
+    FastH1Conn* conn{nullptr};
+    bool sse_headers_sent{false};
 
     AsyncReqSlot() : ctx(req, res, nullptr) {}
 
@@ -121,6 +123,8 @@ struct AsyncReqSlot {
         res.reset();
         ctx.reset();
         trim_scratch_strings(owned_buf, 8192);
+        conn = nullptr;
+        sse_headers_sent = false;
     }
 };
 
@@ -967,6 +971,8 @@ void FastH1Conn::dispatch_async_request(const Router::MatchResult& match_res, bo
     }
 
     AsyncReqSlot* slot = g_async_slots.acquire(services_);
+    slot->conn = this;
+    slot->sse_headers_sent = false;
     slot->owned_buf.assign(unparsed.data(), bytes_consumed);
     slot->req = std::move(scratch.req);
     slot->req.rebase_views(unparsed.data(), bytes_consumed, slot->owned_buf.data());
@@ -975,7 +981,32 @@ void FastH1Conn::dispatch_async_request(const Router::MatchResult& match_res, bo
     retain_unparsed(using_accum, data, off + bytes_consumed);
     flags_ |= FLAG_PAUSED_RECV;
     ++inflight_;
-    loop_->spawn(run_async_request(this, match_res, slot));
+    slot->ctx.set_sse_provider(SseProvider{
+        .user_data = slot,
+        .build = [](void* ud) -> SseWriteFn {
+            auto* s = static_cast<AsyncReqSlot*>(ud);
+            auto batch = std::make_shared<std::string>();
+            return [s, batch = std::move(batch)](std::string frame) -> core::Task<void> {
+                if (!s->sse_headers_sent) {
+                    s->conn->maybe_add_alt_svc(s->res);
+                    Http1Serializer::append_headers(s->res, *batch);
+                    s->sse_headers_sent = true;
+                }
+                Http1Serializer::serialize_chunk(frame, *batch);
+                std::string to_send;
+                to_send.swap(*batch);
+                (void)(co_await send_plain_or_tls_async(s->conn, to_send));
+            };
+        }
+    });
+    // spawn(..., &on_async_slot_done, slot) resumes immediately until first co_await and may
+    // synchronously recycle or destroy `this`; do not access `this` after spawning.
+    if (match_res.route_found && match_res.handler && match_res.handler->is_async() &&
+        router_->global_middleware().empty() && !router_->error_handler()) [[likely]] {
+        loop_->spawn(match_res.handler->invoke_async(slot->ctx), &FastH1Conn::on_async_slot_done, slot);
+    } else {
+        loop_->spawn(router_->dispatch_matched(match_res, slot->ctx), &FastH1Conn::on_async_slot_done, slot);
+    }
 }
 
 void FastH1Conn::process_buffer(std::string_view slice, int bid) noexcept {
@@ -1169,141 +1200,126 @@ core::Task<bool> FastH1Conn::send_plain_or_tls_async(FastH1Conn* conn, std::stri
     co_return r == static_cast<int>(rest.size());
 }
 
-core::Task<void> FastH1Conn::run_async_request(FastH1Conn* conn,
-                                               Router::MatchResult match,
-                                               AsyncReqSlot* slot) {
-    AsyncSlotGuard slot_guard{slot};
+void FastH1Conn::on_async_slot_done(void* slot_ptr, std::exception_ptr ex) noexcept {
+    AsyncSlotGuard slot_guard{static_cast<AsyncReqSlot*>(slot_ptr)};
+    AsyncReqSlot* slot = slot_guard.slot;
+    FastH1Conn* conn = slot->conn;
     Request& req = slot->req;
     Response& res = slot->res;
     Context& ctx = slot->ctx;
-    bool sse_headers_sent = false;
-    struct SseCtx {
-        FastH1Conn* conn;
-        Response& res;
-        bool& headers_sent;
-    } sse_ctx{conn, res, sse_headers_sent};
 
-    SseProvider sse_provider{
-        .user_data = &sse_ctx,
-        .build = [](void* ud) -> SseWriteFn {
-            auto* c = static_cast<SseCtx*>(ud);
-            auto batch = std::make_shared<std::string>();
-            return [c, batch = std::move(batch)](std::string frame) -> core::Task<void> {
-                if (!c->headers_sent) {
-                    c->conn->maybe_add_alt_svc(c->res);
-                    Http1Serializer::append_headers(c->res, *batch);
-                    c->headers_sent = true;
-                }
-                Http1Serializer::serialize_chunk(frame, *batch);
-                std::string to_send;
-                to_send.swap(*batch);
-                (void)(co_await send_plain_or_tls_async(c->conn, to_send));
-            };
-        }
-    };
-    ctx.set_sse_provider(sse_provider);
-
-    if (match.route_found && match.handler != nullptr &&
-        conn->router_->global_middleware().empty() && !conn->router_->error_handler()) [[likely]] {
-        std::exception_ptr ex{nullptr};
+    if (ex) [[unlikely]] {
+        std::string detail = "An internal server error occurred.";
         try {
-            co_await (*match.handler)(ctx);
-        } catch (...) {
-            ex = std::current_exception();
-        }
-        if (ex) {
-            std::string detail = "An internal server error occurred.";
-            try {
-                std::rethrow_exception(ex);
-            } catch (const std::exception& e) {
-                detail = e.what();
-            } catch (...) {}
-            ctx.problem(StatusCode::InternalServerError, "Internal Server Error", detail);
-        }
-    } else {
-        co_await conn->router_->dispatch_matched(match, ctx);
+            std::rethrow_exception(ex);
+        } catch (const std::exception& e) {
+            detail = e.what();
+        } catch (...) {}
+        ctx.problem(StatusCode::InternalServerError, "Internal Server Error", detail);
     }
 
-    if (conn->flags_ & (FLAG_CLOSING | FLAG_HANDED_OFF)) {
+    if (conn->flags_ & (FLAG_CLOSING | FLAG_HANDED_OFF)) [[unlikely]] {
         slot_guard.release_now();
         --conn->inflight_;
         conn->maybe_destroy();
-        co_return;
+        return;
     }
 
     bool keep_alive = Http1Connection::evaluate_keep_alive(req, res);
     conn->maybe_add_alt_svc(res);
 
-    if (!res.has_file() && !res.is_sse()) [[likely]] {
-        auto& batch = g_scratch.resp_batch;
-        batch.clear();
-        if (req.method() == Method::HEAD) {
+    if (res.has_file() || res.is_sse()) [[unlikely]] {
+        slot_guard.slot = nullptr; // ownership transferred to run_async_special
+        conn->loop_->spawn(run_async_special(conn, slot, keep_alive));
+        return;
+    }
+
+    auto& batch = g_scratch.resp_batch;
+    batch.clear();
+    if (req.method() == Method::HEAD) {
+        Http1Serializer::append_headers(res, batch);
+    } else {
+        Http1Serializer::append_response(res, batch);
+    }
+    slot_guard.release_now();
+
+    std::string_view wire = batch;
+    auto& tx_wire = g_scratch.tls_tx_scratch;
+    if (conn->tls_ && !conn->tls_->ktls_tx) {
+        tx_wire.clear();
+        if (!conn->encrypt_tls_payload(batch, tx_wire)) {
+            trim_scratch_strings(batch);
+            trim_scratch_strings(tx_wire);
+            --conn->inflight_;
+            conn->begin_close();
+            return;
+        }
+        trim_scratch_strings(batch);
+        wire = tx_wire;
+    }
+    int sent = core::IoEngine::send_now(conn->fd_, wire.data(), wire.size());
+    if (sent == static_cast<int>(wire.size())) [[likely]] {
+        trim_scratch_strings(batch);
+        trim_scratch_strings(tx_wire);
+    } else if (sent >= 0 || is_transient_send_error(sent)) {
+        size_t done = sent > 0 ? static_cast<size_t>(sent) : 0;
+        std::string rest(wire.data() + done, wire.size() - done);
+        trim_scratch_strings(batch);
+        trim_scratch_strings(tx_wire);
+        conn->loop_->spawn(run_async_flush(conn, std::move(rest), !keep_alive));
+        return;
+    } else {
+        trim_scratch_strings(batch);
+        trim_scratch_strings(tx_wire);
+        keep_alive = false;
+    }
+
+    --conn->inflight_;
+    if (conn->flags_ & (FLAG_CLOSING | FLAG_HANDED_OFF)) {
+        conn->maybe_destroy();
+        return;
+    }
+    if (!keep_alive) {
+        conn->begin_close();
+        return;
+    }
+    conn->process_accumulated();
+}
+
+core::Task<void> FastH1Conn::run_async_special(FastH1Conn* conn,
+                                               AsyncReqSlot* slot,
+                                               bool keep_alive) {
+    AsyncSlotGuard slot_guard{slot};
+    Request& req = slot->req;
+    Response& res = slot->res;
+    std::string batch;
+    if (res.has_file()) {
+        Http1Serializer::append_headers(res, batch);
+        std::string fpath(res.file_path());
+        size_t fsz = res.file_size();
+        auto fhandle = res.file_handle();
+        const bool send_file_body = (req.method() != Method::HEAD && fsz > 0);
+        slot_guard.release_now();
+        bool send_ok = co_await send_plain_or_tls_async(conn, batch);
+        if (!send_ok) {
+            keep_alive = false;
+        } else if (send_file_body) {
+            if (!conn->tls_) {
+                bool ok = co_await Http1Connection::stream_file(*conn->loop_, conn->fd_, fpath, fsz, std::move(fhandle));
+                if (!ok) keep_alive = false;
+            } else {
+                bool ok = co_await stream_tls_file(conn, fpath, fsz);
+                if (!ok) keep_alive = false;
+            }
+        }
+    } else { // is_sse
+        if (!slot->sse_headers_sent) {
             Http1Serializer::append_headers(res, batch);
-        } else {
-            Http1Serializer::append_response(res, batch);
         }
         slot_guard.release_now();
-        // Synchronous send attempt using shared scratch before any co_await
-        std::string_view wire = batch;
-        auto& tx_wire = g_scratch.tls_tx_scratch;
-        if (conn->tls_ && !conn->tls_->ktls_tx) {
-            tx_wire.clear();
-            if (!conn->encrypt_tls_payload(batch, tx_wire)) {
-                trim_scratch_strings(batch);
-                trim_scratch_strings(tx_wire);
-                --conn->inflight_;
-                conn->begin_close();
-                co_return;
-            }
-            trim_scratch_strings(batch);
-            wire = tx_wire;
-        }
-        int sent = core::IoEngine::send_now(conn->fd_, wire.data(), wire.size());
-        if (sent == static_cast<int>(wire.size())) [[likely]] {
-            trim_scratch_strings(batch);
-            trim_scratch_strings(tx_wire);
-        } else if (sent >= 0 || is_transient_send_error(sent)) {
-            size_t done = sent > 0 ? static_cast<size_t>(sent) : 0;
-            std::string rest(wire.data() + done, wire.size() - done);
-            trim_scratch_strings(batch);
-            trim_scratch_strings(tx_wire);
-            int r = co_await conn->loop_->engine().send_all(conn->fd_, rest);
-            if (r != static_cast<int>(rest.size())) keep_alive = false;
-        } else {
-            trim_scratch_strings(batch);
-            trim_scratch_strings(tx_wire);
-            keep_alive = false;
-        }
-    } else {
-        std::string batch;
-        if (res.has_file()) {
-            Http1Serializer::append_headers(res, batch);
-            std::string fpath(res.file_path());
-            size_t fsz = res.file_size();
-            auto fhandle = res.file_handle();
-            const bool send_file_body = (req.method() != Method::HEAD && fsz > 0);
-            slot_guard.release_now();
-            bool send_ok = co_await send_plain_or_tls_async(conn, batch);
-            if (!send_ok) {
-                keep_alive = false;
-            } else if (send_file_body) {
-                if (!conn->tls_) {
-                    bool ok = co_await Http1Connection::stream_file(*conn->loop_, conn->fd_, fpath, fsz, std::move(fhandle));
-                    if (!ok) keep_alive = false;
-                } else {
-                    bool ok = co_await stream_tls_file(conn, fpath, fsz);
-                    if (!ok) keep_alive = false;
-                }
-            }
-        } else { // is_sse
-            if (!sse_headers_sent) {
-                Http1Serializer::append_headers(res, batch);
-            }
-            slot_guard.release_now();
-            batch.append("0\r\n\r\n");
-            (void)(co_await send_plain_or_tls_async(conn, batch));
-            keep_alive = false;
-        }
+        batch.append("0\r\n\r\n");
+        (void)(co_await send_plain_or_tls_async(conn, batch));
+        keep_alive = false;
     }
 
     --conn->inflight_;

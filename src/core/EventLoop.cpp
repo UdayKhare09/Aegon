@@ -51,10 +51,19 @@ void EventLoop::pin_to_core(int core_id) {
 }
 
 void EventLoop::spawn(Task<void> task) {
+    spawn(std::move(task), nullptr, nullptr);
+}
+
+void EventLoop::spawn(Task<void> task, RootCompleteFn on_complete, void* complete_ctx) {
     auto h = task.release();
-    if (!h) return;
+    if (!h) {
+        if (on_complete) on_complete(complete_ctx, nullptr);
+        return;
+    }
     auto& p = h.promise();
     p.root_handle_ = h;
+    p.root_on_complete_ = on_complete;
+    p.root_complete_ctx_ = complete_ctx;
     roots_.link(&p);
     // If it runs to completion right here, its final awaiter unlinks and destroys it.
     h.resume();

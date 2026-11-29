@@ -435,8 +435,8 @@ public:
             try {
                 if (match_res.handler->is_sync()) {
                     match_res.handler->invoke_sync(ctx);
-                } else {
-                    co_await (*match_res.handler)(ctx);
+                } else if (match_res.handler->is_async()) {
+                    co_await match_res.handler->invoke_async(ctx);
                 }
             } catch (...) {
                 ex = std::current_exception();
@@ -478,8 +478,8 @@ public:
             if (match_res.route_found && match_res.handler) {
                 if (match_res.handler->is_sync()) {
                     match_res.handler->invoke_sync(ctx);
-                } else {
-                    co_await (*match_res.handler)(ctx);
+                } else if (match_res.handler->is_async()) {
+                    co_await match_res.handler->invoke_async(ctx);
                 }
             } else if (match_res.method_not_allowed) {
                 std::string allow_str;

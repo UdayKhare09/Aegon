@@ -57,6 +57,11 @@ public:
         sync_fn_(ctx);
     }
 
+    core::Task<void> invoke_async(Context& ctx) const {
+        assert(kind_ == Kind::Async && async_fn_ != nullptr);
+        return async_fn_(ctx);
+    }
+
     core::Task<void> operator()(Context& ctx) const {
         if (kind_ == Kind::Sync) {
             sync_fn_(ctx);

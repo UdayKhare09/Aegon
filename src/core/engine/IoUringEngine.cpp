@@ -183,7 +183,7 @@ int IoUringEngine::submit_and_wait(uint32_t min_complete) {
     if (timers_.empty() || min_complete == 0) {
         return io_uring_submit_and_wait(&ring_, min_complete);
     }
-    const uint64_t now = now_ns_ ? now_ns_ : monotonic_ns();
+    const uint64_t now = monotonic_ns();
     const uint64_t due = timers_.front()->deadline_ns;
     if (due <= now || io_uring_cq_ready(&ring_) > 0) {
         return io_uring_submit_and_get_events(&ring_);
@@ -200,12 +200,13 @@ int IoUringEngine::submit_and_wait(uint32_t min_complete) {
 size_t IoUringEngine::process_completions() noexcept {
     if (!initialized_) return 0;
 
+    size_t count = 0;
     struct io_uring_cqe* cqe = nullptr;
     unsigned head = 0;
-    size_t count = 0;
+    unsigned cq_seen = 0;
 
     io_uring_for_each_cqe(&ring_, head, cqe) {
-        ++count;
+        ++cq_seen;
         uint64_t user_data = cqe->user_data;
         int res            = cqe->res;
         uint32_t flags     = cqe->flags;
@@ -227,8 +228,9 @@ size_t IoUringEngine::process_completions() noexcept {
         }
     }
 
-    if (count > 0) {
-        io_uring_cq_advance(&ring_, static_cast<unsigned>(count));
+    if (cq_seen > 0) {
+        io_uring_cq_advance(&ring_, cq_seen);
+        count += cq_seen;
     }
 
     if (has_posted_.load(std::memory_order_acquire)) {
@@ -499,11 +501,9 @@ void IoUringEngine::cancel_timeout(TimeoutAwaiter& aw) noexcept {
 
 size_t IoUringEngine::fire_timers() noexcept {
     if (timers_.empty()) {
-        now_ns_ = 0;
         return 0;
     }
     const uint64_t now = monotonic_ns();
-    now_ns_ = now;
     size_t fired = 0;
     while (!timers_.empty() && timers_.front()->deadline_ns <= now) {
         TimeoutAwaiter* aw = timers_.front();

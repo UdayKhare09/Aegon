@@ -156,9 +156,10 @@ private:
                                                     core::EventLoop* loop,
                                                     core::os_socket_t fd,
                                                     const ServerConfig* cfg);
-    static core::Task<void> run_async_request(FastH1Conn* conn,
-                                              Router::MatchResult match,
-                                              AsyncReqSlot* slot);
+    static void on_async_slot_done(void* slot_ptr, std::exception_ptr ex) noexcept;
+    static core::Task<void> run_async_special(FastH1Conn* conn,
+                                              AsyncReqSlot* slot,
+                                              bool keep_alive);
     static core::Task<void> run_async_flush(FastH1Conn* conn, std::string pending, bool close_after);
     static core::Task<void> run_async_file(FastH1Conn* conn,
                                            std::string file_path,
