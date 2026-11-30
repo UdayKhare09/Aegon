@@ -44,6 +44,13 @@ public:
 
     void add(std::string_view name, std::string_view value) {
         update_flags(name);
+        add_raw(name, value);
+    }
+
+    /**
+     * @brief Append header entry without re-scanning name flags (caller calls mark_flag).
+     */
+    void add_raw(std::string_view name, std::string_view value) {
         if (size_ < INLINE_CAPACITY) {
             inline_headers_[size_++] = {name, value};
         } else {
@@ -53,6 +60,8 @@ public:
             heap_headers_.push_back({name, value});
         }
     }
+
+    void mark_flag(Flags f) noexcept { flags_ |= f; }
 
     void set(std::string_view name, std::string_view value) {
         update_flags(name);

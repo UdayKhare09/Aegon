@@ -26,16 +26,26 @@ public:
             trailers_->clear();
         }
         is_trailers_only_ = false;
-        body_.clear();
+        if (!body_.empty()) {
+            body_.clear();
+        }
         body_view_ = {};
         is_chunked_ = false;
         is_sse_ = false;
         is_file_ = false;
-        file_path_.clear();
-        file_handle_.reset();
+        if (!file_path_.empty()) {
+            file_path_.clear();
+        }
+        if (file_handle_) {
+            file_handle_.reset();
+        }
         file_size_ = 0;
-        owned_strings_.clear();
-        body_owner_.reset();
+        if (!owned_strings_.empty()) {
+            owned_strings_.clear();
+        }
+        if (body_owner_) {
+            body_owner_.reset();
+        }
     }
 
     // Fluent setters

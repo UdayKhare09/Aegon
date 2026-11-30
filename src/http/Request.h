@@ -36,7 +36,9 @@ public:
         path_ = "/";
         query_ = {};
         body_ = {};
-        decoded_body_storage_.clear();
+        if (!decoded_body_storage_.empty()) {
+            decoded_body_storage_.clear();
+        }
         headers_.clear();
         expect_continue_ = false;
         is_upgrade_h2c_ = false;

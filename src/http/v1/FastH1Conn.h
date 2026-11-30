@@ -126,6 +126,8 @@ private:
     void process_tls_bytes(std::string_view slice, int bid) noexcept;
     bool apply_tls_key_update(uint8_t update_req) noexcept;
     bool encrypt_tls_payload(std::string_view plain, std::string& out, uint8_t record_type = 0x17) noexcept;
+    bool encrypt_tls_payload_parts(std::string_view part1, std::string_view part2, std::string& out, uint8_t record_type = 0x17) noexcept;
+    void send_wire_and_finish(std::string_view wire, bool keep_alive) noexcept;
     void process_buffer(std::string_view slice, int bid) noexcept;
     void process_accumulated() noexcept;
     void retain_unparsed(bool using_accum, std::string_view data, size_t off) noexcept;

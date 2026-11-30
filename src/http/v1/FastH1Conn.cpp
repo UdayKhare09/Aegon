@@ -5,7 +5,9 @@
 #include "http/v2/Http2Frame.h"
 #include "http/websocket/WebSocketHandshake.h"
 #include <fcntl.h>
+#include <openssl/core_names.h>
 #include <openssl/evp.h>
+#include <openssl/params.h>
 #include <unistd.h>
 #include <algorithm>
 #include <array>
@@ -411,6 +413,11 @@ void FastH1Conn::trim_accum(size_t consumed) noexcept {
 }
 
 bool FastH1Conn::encrypt_tls_payload(std::string_view plain, std::string& out, uint8_t record_type) noexcept {
+    return encrypt_tls_payload_parts(plain, {}, out, record_type);
+}
+
+bool FastH1Conn::encrypt_tls_payload_parts(std::string_view part1, std::string_view part2,
+                                             std::string& out, uint8_t record_type) noexcept {
     if (!tls_) return false;
     TlsCacheSlot* slot = g_tls_cache.acquire(conn_id_, *tls_);
     if (!slot) return false;
@@ -423,9 +430,10 @@ bool FastH1Conn::encrypt_tls_payload(std::string_view plain, std::string& out, u
         return false;
     };
 
+    const size_t total_plain = part1.size() + part2.size();
     size_t off = 0;
-    while (off < plain.size() || (plain.empty() && off == 0)) {
-        const size_t chunk = std::min(plain.size() - off, TLS_MAX_PLAINTEXT_RECORD);
+    while (off < total_plain || (total_plain == 0 && off == 0)) {
+        const size_t chunk = std::min(total_plain - off, TLS_MAX_PLAINTEXT_RECORD);
         const size_t ct_len = chunk + 1; // payload + 1-byte inner content type
         const size_t rec_payload_len = ct_len + 16; // + 16B GCM tag
 
@@ -446,20 +454,36 @@ bool FastH1Conn::encrypt_tls_payload(std::string_view plain, std::string& out, u
             EVP_EncryptUpdate(slot->tx, nullptr, &l1, rec, 5) != 1) {
             return fail();
         }
-        l1 = 0;
-        if (chunk > 0 && EVP_EncryptUpdate(slot->tx, rec + 5, &l1,
-                                           reinterpret_cast<const uint8_t*>(plain.data() + off),
-                                           static_cast<int>(chunk)) != 1) {
-            return fail();
+        size_t written = 0;
+        if (off < part1.size()) {
+            const size_t n1 = std::min(chunk, part1.size() - off);
+            l1 = 0;
+            if (n1 > 0 && EVP_EncryptUpdate(slot->tx, rec + 5, &l1,
+                                            reinterpret_cast<const uint8_t*>(part1.data() + off),
+                                            static_cast<int>(n1)) != 1) {
+                return fail();
+            }
+            written += static_cast<size_t>(l1);
         }
-        if (EVP_EncryptUpdate(slot->tx, rec + 5 + l1, &l2, &record_type, 1) != 1 ||
-            EVP_EncryptFinal_ex(slot->tx, rec + 5 + l1 + l2, &l3) != 1 ||
+        if (written < chunk) {
+            const size_t p2_off = (off > part1.size()) ? (off - part1.size()) : 0;
+            const size_t n2 = chunk - written;
+            l1 = 0;
+            if (n2 > 0 && EVP_EncryptUpdate(slot->tx, rec + 5 + written, &l1,
+                                            reinterpret_cast<const uint8_t*>(part2.data() + p2_off),
+                                            static_cast<int>(n2)) != 1) {
+                return fail();
+            }
+            written += static_cast<size_t>(l1);
+        }
+        if (EVP_EncryptUpdate(slot->tx, rec + 5 + written, &l2, &record_type, 1) != 1 ||
+            EVP_EncryptFinal_ex(slot->tx, rec + 5 + written + l2, &l3) != 1 ||
             EVP_CIPHER_CTX_ctrl(slot->tx, EVP_CTRL_AEAD_GET_TAG, 16, rec + 5 + ct_len) != 1) {
             return fail();
         }
 
         off += chunk;
-        if (plain.empty()) break;
+        if (total_plain == 0) break;
     }
     return true;
 }
@@ -569,10 +593,15 @@ void FastH1Conn::process_tls_bytes(std::string_view slice, int bid) noexcept {
         build_tls13_nonce(tls_->rx_iv, tls_->rx_seq++, nonce);
 
         int outl = 0, finl = 0;
-        if (EVP_DecryptInit_ex(slot->rx, nullptr, nullptr, nullptr, nonce) != 1 ||
+        OSSL_PARAM tag_params[2] = {
+            OSSL_PARAM_construct_octet_string(OSSL_CIPHER_PARAM_AEAD_TAG,
+                                              const_cast<uint8_t*>(hdr + 5 + ct_len), 16),
+            OSSL_PARAM_construct_end()
+        };
+        if (EVP_DecryptInit_ex2(slot->rx, nullptr, nullptr, nonce, nullptr) != 1 ||
             EVP_DecryptUpdate(slot->rx, nullptr, &outl, hdr, 5) != 1 ||
             EVP_DecryptUpdate(slot->rx, pt_dst, &outl, hdr + 5, static_cast<int>(ct_len)) != 1 ||
-            EVP_CIPHER_CTX_ctrl(slot->rx, EVP_CTRL_AEAD_SET_TAG, 16, const_cast<uint8_t*>(hdr + 5 + ct_len)) != 1 ||
+            EVP_CIPHER_CTX_set_params(slot->rx, tag_params) != 1 ||
             EVP_DecryptFinal_ex(slot->rx, pt_dst + outl, &finl) != 1) {
             fatal_error = true;
             break;
@@ -630,10 +659,22 @@ void FastH1Conn::process_tls_bytes(std::string_view slice, int bid) noexcept {
 
     if (!using_accum) {
         if (pos < wire.size() && !close_requested) {
+            if (wire.size() - pos >= 5) {
+                const auto* rem = reinterpret_cast<const uint8_t*>(wire.data() + pos);
+                const uint16_t rlen = static_cast<uint16_t>((static_cast<uint16_t>(rem[3]) << 8) | rem[4]);
+                const size_t expected = 5 + static_cast<size_t>(rlen);
+                if (expected <= TLS_MAX_PLAINTEXT_RECORD + 261 && tls_->rx_cipher_accum.capacity() < expected) {
+                    tls_->rx_cipher_accum.reserve(expected);
+                }
+            }
             tls_->rx_cipher_accum.assign(wire.substr(pos));
         }
     } else if (close_requested || pos >= tls_->rx_cipher_accum.size()) {
-        std::string{}.swap(tls_->rx_cipher_accum);
+        if (close_requested || tls_->rx_cipher_accum.capacity() > 65536) {
+            std::string{}.swap(tls_->rx_cipher_accum);
+        } else {
+            tls_->rx_cipher_accum.clear();
+        }
     } else if (pos > 0) {
         tls_->rx_cipher_accum.erase(0, pos);
     }
@@ -951,6 +992,38 @@ bool FastH1Conn::dispatch_sync_result(bool using_accum, std::string_view data,
         return true;
     } else if (scratch.req.method() == Method::HEAD) {
         Http1Serializer::append_headers(scratch.res, scratch.resp_batch);
+    } else if (tls_ && !tls_->ktls_tx && !scratch.res.is_chunked() &&
+               scratch.resp_batch.empty() && scratch.res.body().size() >= 1024 &&
+               (!keep_alive || off + bytes_consumed == data.size())) {
+        // Encrypt headers + large body directly into tls_tx_scratch without copying body into resp_batch.
+        Http1Serializer::append_headers(scratch.res, scratch.resp_batch);
+        auto& tx_wire = scratch.tls_tx_scratch;
+        tx_wire.clear();
+        const bool ok = encrypt_tls_payload_parts(scratch.resp_batch, scratch.res.body(), tx_wire);
+        trim_scratch_strings(scratch.resp_batch);
+        if (!ok) {
+            trim_scratch_strings(tx_wire);
+            if (buffer_held) {
+                loop_->buffer_pool().return_buffer(static_cast<uint16_t>(bid));
+                buffer_held = false;
+            }
+            scratch.reset(nullptr);
+            begin_close();
+            return false;
+        }
+        off += bytes_consumed;
+        if (!keep_alive) {
+            req_accum_.reset();
+        } else {
+            retain_unparsed(using_accum, data, off);
+        }
+        if (buffer_held) {
+            loop_->buffer_pool().return_buffer(static_cast<uint16_t>(bid));
+            buffer_held = false;
+        }
+        scratch.reset(nullptr);
+        send_wire_and_finish(tx_wire, keep_alive);
+        return false;
     } else {
         Http1Serializer::append_response(scratch.res, scratch.resp_batch);
     }
@@ -1110,23 +1183,10 @@ void FastH1Conn::process_buffer(std::string_view slice, int bid) noexcept {
     flush_or_schedule(keep_alive);
 }
 
-void FastH1Conn::flush_or_schedule(bool keep_alive) noexcept {
+void FastH1Conn::send_wire_and_finish(std::string_view wire, bool keep_alive) noexcept {
     auto& batch = g_scratch.resp_batch;
-    if (!batch.empty()) {
-        std::string_view wire = batch;
-        auto& tx_wire = g_scratch.tls_tx_scratch;
-        if (tls_ && !tls_->ktls_tx) {
-            tx_wire.clear();
-            if (!encrypt_tls_payload(batch, tx_wire)) {
-                trim_scratch_strings(batch);
-                trim_scratch_strings(tx_wire);
-                begin_close();
-                return;
-            }
-            trim_scratch_strings(batch);
-            wire = tx_wire;
-        }
-
+    auto& tx_wire = g_scratch.tls_tx_scratch;
+    if (!wire.empty()) {
         int sent = core::IoEngine::send_now(fd_, wire.data(), wire.size());
         if (sent == static_cast<int>(wire.size())) [[likely]] {
             trim_scratch_strings(batch);
@@ -1154,6 +1214,24 @@ void FastH1Conn::flush_or_schedule(bool keep_alive) noexcept {
     if (!tls_ && !(flags_ & FLAG_ARMED)) {
         rearm_recv();
     }
+}
+
+void FastH1Conn::flush_or_schedule(bool keep_alive) noexcept {
+    auto& batch = g_scratch.resp_batch;
+    std::string_view wire = batch;
+    if (!batch.empty() && tls_ && !tls_->ktls_tx) {
+        auto& tx_wire = g_scratch.tls_tx_scratch;
+        tx_wire.clear();
+        if (!encrypt_tls_payload(batch, tx_wire)) {
+            trim_scratch_strings(batch);
+            trim_scratch_strings(tx_wire);
+            begin_close();
+            return;
+        }
+        trim_scratch_strings(batch);
+        wire = tx_wire;
+    }
+    send_wire_and_finish(wire, keep_alive);
 }
 
 core::Task<bool> FastH1Conn::stream_tls_file(FastH1Conn* conn, std::string file_path, size_t file_size) {

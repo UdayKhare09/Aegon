@@ -81,14 +81,16 @@ public:
         }
         return std::string_view::npos;
 #elif defined(__AVX2__)
-        const __m256i target = _mm256_set1_epi8(c);
         size_t i = 0;
-        for (; i + 32 <= len; i += 32) {
-            __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + i));
-            __m256i cmp = _mm256_cmpeq_epi8(chunk, target);
-            uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(cmp));
-            if (mask != 0) {
-                return pos + i + std::countr_zero(mask);
+        if (len >= 32) {
+            const __m256i target = _mm256_set1_epi8(c);
+            for (; i + 32 <= len; i += 32) {
+                __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + i));
+                __m256i cmp = _mm256_cmpeq_epi8(chunk, target);
+                uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(cmp));
+                if (mask != 0) {
+                    return pos + i + std::countr_zero(mask);
+                }
             }
         }
 #elif defined(__SSE4_2__)
@@ -737,6 +739,14 @@ public:
         return true;
     }
 
+    static constexpr auto HEADER_VALUE_TABLE = []() consteval {
+        std::array<bool, 256> table{};
+        for (int i = 0; i < 256; ++i) {
+            table[static_cast<size_t>(i)] = (i == '\t') || (i >= 0x20 && i != 0x7F);
+        }
+        return table;
+    }();
+
     /**
      * @brief Validate HTTP header value per RFC 9112 §2.2 / RFC 9110 §5.5:
      * Rejects bare CR ('\r'), NUL, and CTLs (< 0x20 except '\t'), and DEL (0x7F).
@@ -747,62 +757,67 @@ public:
         size_t i = 0;
 
 #if defined(__AVX2__)
-        const __m256i cr = _mm256_set1_epi8('\r');
-        const __m256i del = _mm256_set1_epi8(0x7F);
-        const __m256i tab = _mm256_set1_epi8('\t');
-        const __m256i ctl_limit = _mm256_set1_epi8(0x20);
+        if (len >= 32) {
+            const __m256i cr = _mm256_set1_epi8('\r');
+            const __m256i del = _mm256_set1_epi8(0x7F);
+            const __m256i tab = _mm256_set1_epi8('\t');
+            const __m256i ctl_limit = _mm256_set1_epi8(0x20);
 
-        for (; i + 32 <= len; i += 32) {
-            __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + i));
-            __m256i is_cr = _mm256_cmpeq_epi8(chunk, cr);
-            __m256i is_del = _mm256_cmpeq_epi8(chunk, del);
-            __m256i is_tab = _mm256_cmpeq_epi8(chunk, tab);
-            __m256i is_ctl = _mm256_cmpgt_epi8(_mm256_subs_epu8(ctl_limit, chunk), _mm256_setzero_si256());
-            __m256i bad_ctl = _mm256_andnot_si256(is_tab, is_ctl);
-            __m256i bad = _mm256_or_si256(_mm256_or_si256(is_cr, is_del), bad_ctl);
-            if (_mm256_movemask_epi8(bad) != 0) return false;
+            for (; i + 32 <= len; i += 32) {
+                __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + i));
+                __m256i is_cr = _mm256_cmpeq_epi8(chunk, cr);
+                __m256i is_del = _mm256_cmpeq_epi8(chunk, del);
+                __m256i is_tab = _mm256_cmpeq_epi8(chunk, tab);
+                __m256i is_ctl = _mm256_cmpgt_epi8(_mm256_subs_epu8(ctl_limit, chunk), _mm256_setzero_si256());
+                __m256i bad_ctl = _mm256_andnot_si256(is_tab, is_ctl);
+                __m256i bad = _mm256_or_si256(_mm256_or_si256(is_cr, is_del), bad_ctl);
+                if (_mm256_movemask_epi8(bad) != 0) return false;
+            }
         }
 #elif defined(__SSE4_2__)
-        const __m128i cr = _mm_set1_epi8('\r');
-        const __m128i del = _mm_set1_epi8(0x7F);
-        const __m128i tab = _mm_set1_epi8('\t');
-        const __m128i ctl_limit = _mm_set1_epi8(0x20);
+        if (len >= 16) {
+            const __m128i cr = _mm_set1_epi8('\r');
+            const __m128i del = _mm_set1_epi8(0x7F);
+            const __m128i tab = _mm_set1_epi8('\t');
+            const __m128i ctl_limit = _mm_set1_epi8(0x20);
 
-        for (; i + 16 <= len; i += 16) {
-            __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + i));
-            __m128i is_cr = _mm_cmpeq_epi8(chunk, cr);
-            __m128i is_del = _mm_cmpeq_epi8(chunk, del);
-            __m128i is_tab = _mm_cmpeq_epi8(chunk, tab);
-            __m128i is_ctl = _mm_cmpgt_epi8(_mm_subs_epu8(ctl_limit, chunk), _mm_setzero_si128());
-            __m128i bad_ctl = _mm_andnot_si128(is_tab, is_ctl);
-            __m128i bad = _mm_or_si128(_mm_or_si128(is_cr, is_del), bad_ctl);
-            if ((_mm_movemask_epi8(bad) & 0xFFFF) != 0) return false;
+            for (; i + 16 <= len; i += 16) {
+                __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + i));
+                __m128i is_cr = _mm_cmpeq_epi8(chunk, cr);
+                __m128i is_del = _mm_cmpeq_epi8(chunk, del);
+                __m128i is_tab = _mm_cmpeq_epi8(chunk, tab);
+                __m128i is_ctl = _mm_cmpgt_epi8(_mm_subs_epu8(ctl_limit, chunk), _mm_setzero_si128());
+                __m128i bad_ctl = _mm_andnot_si128(is_tab, is_ctl);
+                __m128i bad = _mm_or_si128(_mm_or_si128(is_cr, is_del), bad_ctl);
+                if ((_mm_movemask_epi8(bad) & 0xFFFF) != 0) return false;
+            }
         }
 #elif defined(__ARM_NEON) || defined(__aarch64__)
-        const uint8x16_t cr = vdupq_n_u8(static_cast<uint8_t>('\r'));
-        const uint8x16_t del = vdupq_n_u8(0x7F);
-        const uint8x16_t tab = vdupq_n_u8(static_cast<uint8_t>('\t'));
-        const uint8x16_t ctl_limit = vdupq_n_u8(0x20);
+        if (len >= 16) {
+            const uint8x16_t cr = vdupq_n_u8(static_cast<uint8_t>('\r'));
+            const uint8x16_t del = vdupq_n_u8(0x7F);
+            const uint8x16_t tab = vdupq_n_u8(static_cast<uint8_t>('\t'));
+            const uint8x16_t ctl_limit = vdupq_n_u8(0x20);
 
-        for (; i + 16 <= len; i += 16) {
-            uint8x16_t chunk = vld1q_u8(reinterpret_cast<const uint8_t*>(ptr + i));
-            uint8x16_t is_cr = vceqq_u8(chunk, cr);
-            uint8x16_t is_del = vceqq_u8(chunk, del);
-            uint8x16_t is_tab = vceqq_u8(chunk, tab);
-            uint8x16_t is_ctl = vcltq_u8(chunk, ctl_limit);
-            uint8x16_t bad_ctl = vbicq_u8(is_ctl, is_tab);
-            uint8x16_t bad = vorrq_u8(vorrq_u8(is_cr, is_del), bad_ctl);
+            for (; i + 16 <= len; i += 16) {
+                uint8x16_t chunk = vld1q_u8(reinterpret_cast<const uint8_t*>(ptr + i));
+                uint8x16_t is_cr = vceqq_u8(chunk, cr);
+                uint8x16_t is_del = vceqq_u8(chunk, del);
+                uint8x16_t is_tab = vceqq_u8(chunk, tab);
+                uint8x16_t is_ctl = vcltq_u8(chunk, ctl_limit);
+                uint8x16_t bad_ctl = vbicq_u8(is_ctl, is_tab);
+                uint8x16_t bad = vorrq_u8(vorrq_u8(is_cr, is_del), bad_ctl);
 #if defined(__aarch64__)
-            if (vmaxvq_u8(bad) != 0) return false;
+                if (vmaxvq_u8(bad) != 0) return false;
 #else
-            if ((detail::neon_movemask_u8(bad) & 0xFFFF) != 0) return false;
+                if ((detail::neon_movemask_u8(bad) & 0xFFFF) != 0) return false;
 #endif
+            }
         }
 #endif
 
         for (; i < len; ++i) {
-            unsigned char uc = static_cast<unsigned char>(ptr[i]);
-            if (uc == '\r' || (uc < 0x20 && uc != '\t') || uc == 0x7F) return false;
+            if (!HEADER_VALUE_TABLE[static_cast<uint8_t>(ptr[i])]) return false;
         }
         return true;
     }

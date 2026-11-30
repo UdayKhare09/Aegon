@@ -210,7 +210,7 @@ public:
                 value.remove_suffix(1);
             }
 
-            req.headers().add(name, value);
+            req.headers().add_raw(name, value);
 
             const unsigned char c0 = static_cast<unsigned char>(name[0]) | 0x20U;
             switch (name.size()) {
@@ -231,6 +231,12 @@ public:
                                     return ParseStatus::Error;
                                 }
                             }
+                        }
+                    } else if (c0 == 'd') {
+                        uint32_t w = 0;
+                        std::memcpy(&w, name.data(), 4);
+                        if ((w | 0x20202020U) == 0x65746164U) { // "date" little-endian
+                            req.headers().mark_flag(HeaderMap::FLAG_DATE);
                         }
                     }
                     break;
@@ -257,8 +263,14 @@ public:
                         }
                     }
                     break;
+                case 12:
+                    if (c0 == 'c' && iequals(name, "Content-Type")) {
+                        req.headers().mark_flag(HeaderMap::FLAG_CONTENT_TYPE);
+                    }
+                    break;
                 case 14:
                     if (c0 == 'c' && iequals(name, "Content-Length")) {
+                        req.headers().mark_flag(HeaderMap::FLAG_CONTENT_LENGTH);
                         if (has_content_length) {
                             return ParseStatus::Error; // Duplicate Content-Length forbidden
                         }
@@ -275,6 +287,7 @@ public:
                     break;
                 case 17:
                     if (c0 == 't' && iequals(name, "Transfer-Encoding")) {
+                        req.headers().mark_flag(HeaderMap::FLAG_TRANSFER_ENCODING);
                         if (has_transfer_encoding) {
                             // Duplicate Transfer-Encoding header -> RFC 9112 ambiguous -> 400
                             return ParseStatus::Error;
