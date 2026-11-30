@@ -3,6 +3,7 @@
 #include <atomic>
 #include "core/engine/IoEngine.h"
 #include <liburing.h>
+#include <cstdint>
 #include <unordered_set>
 #include <vector>
 #include <deque>
@@ -98,15 +99,19 @@ private:
     int wakeup_fd_{-1};
     std::unordered_set<uint64_t> cancelled_user_data_{};
 
-    // Timers live in userspace: a binary min-heap of armed awaiters (each knows its slot),
-    // expired after every completion batch. The ring wait is bounded by the earliest
-    // deadline (IORING_ENTER_EXT_ARG), so a timeout costs no SQE, no kernel hrtimer and no CQE.
-    std::vector<TimeoutAwaiter*> timers_{};
-    void timer_swap(size_t a, size_t b) noexcept;
-    void timer_sift_up(size_t i) noexcept;
-    void timer_sift_down(size_t i) noexcept;
-    void timer_remove(size_t i) noexcept;
-    size_t fire_timers() noexcept;
+    // Kernel IORING_OP_TIMEOUT awaiters backed by stable-address slots so destroyed
+    // TimeoutAwaiters never leave dangling user_data pointers across FramePool reuse.
+    struct TimeoutSlot final : IoAwaiter {
+        IoUringEngine* engine{nullptr};
+        TimeoutAwaiter* owner{nullptr};
+        __kernel_timespec ts{};
+        uint32_t index{0};
+        uint32_t next_free{UINT32_MAX};
+        void submit() noexcept override {}
+        void on_completion(int res, uint32_t flags) noexcept override;
+    };
+    std::deque<TimeoutSlot> timeout_slots_{};
+    uint32_t free_timeout_head_{UINT32_MAX};
 
     struct PostedCompletion {
         IoAwaiter* awaiter{nullptr};
