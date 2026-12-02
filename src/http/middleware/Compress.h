@@ -196,13 +196,21 @@ inline bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
         unsigned char x = static_cast<unsigned char>(a[i]), y = static_cast<unsigned char>(b[i]);
-        if (std::tolower(x) != std::tolower(y)) return false;
+        unsigned char lx = (x >= 'A' && x <= 'Z') ? static_cast<unsigned char>(x + 32) : x;
+        unsigned char ly = (y >= 'A' && y <= 'Z') ? static_cast<unsigned char>(y + 32) : y;
+        if (lx != ly) return false;
     }
     return true;
 }
 
 inline float parse_qvalue(std::string_view qsv) noexcept {
     while (!qsv.empty() && (qsv.front() == ' ' || qsv.front() == '\t')) qsv.remove_prefix(1);
+    if (qsv.size() == 1 && qsv[0] >= '0' && qsv[0] <= '1') {
+        return static_cast<float>(qsv[0] - '0');
+    }
+    if (qsv.size() == 3 && qsv[0] == '0' && qsv[1] == '.' && qsv[2] >= '0' && qsv[2] <= '9') {
+        return static_cast<float>(qsv[2] - '0') * 0.1f;
+    }
     float val = 0.0f;
     auto [ptr, ec] = std::from_chars(qsv.data(), qsv.data() + qsv.size(), val);
     (void)ptr;

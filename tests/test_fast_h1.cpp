@@ -375,6 +375,36 @@ void test_fast_h1_middleware_and_error_fallback() {
     server_thread.join();
 }
 
+void test_fast_h1_handoff_shutdown() {
+    std::cout << "[TEST 7] FastH1Conn pending handoff cancelled cleanly on shutdown...\n";
+    constexpr uint16_t PORT = 19924;
+    Router router;
+    router.ws("/ws", [](websocket::WebSocket&) -> aegon::core::Task<void> {
+        co_return;
+    });
+
+    Server server(std::move(router));
+    server.listen(PORT, "127.0.0.1", Protocol::H1 | Protocol::H2c);
+    std::thread server_thread([&]() { server.run(); });
+
+    std::vector<int> fds;
+    for (int i = 0; i < 4; ++i) {
+        int fd = connect_tcp(PORT);
+        // Queue WS upgrades and stop server immediately while handoffs/sockets are active.
+        send_all_blocking(fd,
+            "GET /ws HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n");
+        fds.push_back(fd);
+    }
+    server.stop();
+    server_thread.join();
+    for (int fd : fds) ::close(fd);
+}
+
 } // namespace
 
 int main() {
@@ -384,6 +414,7 @@ int main() {
     test_fast_h1_plaintext_pipeline_async_and_ws();
     test_fast_h1_tls13_key_update();
     test_fast_h1_middleware_and_error_fallback();
+    test_fast_h1_handoff_shutdown();
     std::cout << "ALL test_fast_h1 tests PASSED.\n";
     return 0;
 }

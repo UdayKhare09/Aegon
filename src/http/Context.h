@@ -38,8 +38,18 @@ private:
     std::shared_ptr<grpc::GrpcInboundChannel> grpc_inbound_{nullptr};
 
 public:
+    using LocalStore = std::unordered_map<std::type_index, std::shared_ptr<void>>;
+
     Context(Request& req, Response& res, const ServiceRegistry* services = nullptr) noexcept
         : req_(req), res_(res), services_(services) {}
+
+    [[nodiscard]] std::unique_ptr<LocalStore> take_locals() noexcept {
+        return std::move(local_store_);
+    }
+
+    void set_locals(std::unique_ptr<LocalStore> locals) noexcept {
+        local_store_ = std::move(locals);
+    }
 
     void reset() noexcept {
         if (local_store_) local_store_->clear();

@@ -17,6 +17,9 @@
 
 namespace aegon::http {
 class Server;
+namespace v2 {
+struct FastH2ConnList;
+}
 }
 
 namespace aegon::http::v1 {
@@ -30,8 +33,9 @@ struct AsyncReqSlot;
  */
 struct FastH1Callbacks {
     Server* server{nullptr};
+    v2::FastH2ConnList* h2_conns{nullptr};
     void (*on_h2_direct)(Server* srv, core::EventLoop& loop, core::os_socket_t fd,
-                         std::string initial_data){nullptr};
+                         std::string initial_data, v2::FastH2ConnList* h2_conns){nullptr};
     void (*on_h2_upgrade)(Server* srv, core::EventLoop& loop, core::os_socket_t fd,
                           Request req, std::string raw_req, std::string settings, std::string trailing){nullptr};
     void (*on_websocket)(Server* srv, core::EventLoop& loop, core::os_socket_t fd,
@@ -48,6 +52,7 @@ struct FastH1ConnList {
 
     void link(FastH1Conn* c) noexcept;
     void unlink(FastH1Conn* c) noexcept;
+    void begin_close_all() noexcept;
     void close_all() noexcept;
 };
 
@@ -82,6 +87,7 @@ public:
 
     void start() noexcept;
     void start_tls(std::string initial_ciphertext) noexcept;
+    void begin_close_on_shutdown() noexcept;
     void force_close_on_shutdown() noexcept;
 
     void on_completion(int res, uint32_t cqe_flags) noexcept override;

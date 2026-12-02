@@ -1,8 +1,10 @@
 #pragma once
 
+#include "core/EventLoop.h"
 #include "core/simd/SimdString.h"
 #include "http/ServerConfig.h"
 #include <cstdint>
+#include <cstring>
 #include <string_view>
 #include <string>
 #include <optional>
@@ -230,41 +232,51 @@ inline bool is_hop_by_hop_header(std::string_view name) noexcept {
  * @brief Returns the current HTTP-date formatted string per RFC 9110 §5.6.7 (e.g. "Sun, 06 Nov 1994 08:49:37 GMT").
  * Cached per thread per second to avoid repeated strftime calls across H1, H2, and H3.
  */
-inline std::string_view get_http_date() noexcept {
-    static thread_local time_t last_time = 0;
-    static thread_local char date_buf[64];
-    static thread_local size_t date_len = 0;
-    time_t now = time(nullptr);
-    if (now != last_time) {
-        last_time = now;
-        struct tm gmt;
-        gmtime_r(&now, &gmt);
-        date_len = strftime(date_buf, sizeof(date_buf), "%a, %d %b %Y %H:%M:%S GMT", &gmt);
+namespace detail {
+inline std::string_view cached_http_date_header() noexcept {
+    struct DateCache {
+        uint64_t last_epoch{0};
+        time_t   last_time{0};
+        uint32_t req_counter{0};
+        size_t   hdr_len{0};
+        char     buf[64]{};
+    };
+    static thread_local DateCache cache;
+    const uint64_t epoch = aegon::core::EventLoop::loop_epoch();
+    if (epoch == 0 || epoch != cache.last_epoch || (++cache.req_counter & 127) == 1 ||
+        cache.hdr_len == 0) [[unlikely]] {
+        cache.last_epoch = epoch;
+        const time_t now = ::time(nullptr);
+        if (now != cache.last_time || cache.hdr_len == 0) {
+            cache.last_time = now;
+            struct tm gmt{};
+            ::gmtime_r(&now, &gmt);
+            std::memcpy(cache.buf, "Date: ", 6);
+            const size_t dlen = ::strftime(
+                cache.buf + 6, sizeof(cache.buf) - 6, "%a, %d %b %Y %H:%M:%S GMT\r\n", &gmt);
+            cache.hdr_len = dlen > 0 ? (6 + dlen) : 0;
+        }
     }
-    return {date_buf, date_len};
+    return {cache.buf, cache.hdr_len};
+}
+} // namespace detail
+
+/**
+ * @brief Generates current GMT HTTP date formatted according to RFC 9110
+ * Cached per thread per loop wakeup (and every 128 calls in a busy loop)
+ */
+inline std::string_view get_http_date() noexcept {
+    std::string_view hdr = detail::cached_http_date_header();
+    if (hdr.size() <= 8) return {};
+    return hdr.substr(6, hdr.size() - 8);
 }
 
 /**
  * @brief Returns pre-formatted Date header line "Date: <HTTP-Date>\r\n"
- * Cached per thread per second for single-memcpy HTTP/1 response serialization.
+ * Cached per thread per loop wakeup for single-memcpy HTTP/1 response serialization.
  */
 inline std::string_view get_http_date_header() noexcept {
-    static thread_local time_t last_time = 0;
-    static thread_local char date_hdr_buf[64];
-    static thread_local size_t date_hdr_len = 0;
-    static thread_local uint32_t req_counter = 0;
-    if ((++req_counter & 127) == 1 || date_hdr_len == 0) [[unlikely]] {
-        time_t now = time(nullptr);
-        if (now != last_time || date_hdr_len == 0) {
-            last_time = now;
-            struct tm gmt;
-            gmtime_r(&now, &gmt);
-            std::memcpy(date_hdr_buf, "Date: ", 6);
-            size_t dlen = strftime(date_hdr_buf + 6, sizeof(date_hdr_buf) - 8, "%a, %d %b %Y %H:%M:%S GMT\r\n", &gmt);
-            date_hdr_len = 6 + dlen;
-        }
-    }
-    return {date_hdr_buf, date_hdr_len};
+    return detail::cached_http_date_header();
 }
 
 /**
@@ -290,10 +302,13 @@ inline bool is_all_lower_ascii(std::string_view sv) noexcept {
  */
 inline std::string to_lower_ascii(std::string_view sv) {
     std::string s;
-    s.reserve(sv.size());
-    for (char c : sv) {
-        s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    }
+    s.resize_and_overwrite(sv.size(), [&](char* dst, size_t n) noexcept {
+        for (size_t i = 0; i < n; ++i) {
+            unsigned char c = static_cast<unsigned char>(sv[i]);
+            dst[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
+        }
+        return n;
+    });
     return s;
 }
 

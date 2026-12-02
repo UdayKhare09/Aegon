@@ -21,6 +21,8 @@ namespace aegon::http {
 
 namespace v2 {
 class Http2Connection;
+class FastH2Conn;
+struct FastH2ConnList;
 }
 
 namespace v3 {
@@ -298,10 +300,11 @@ private:
                                  std::optional<core::MultishotRecvStream> existing_stream);
     core::Task<void> handle_tls_connection(core::EventLoop& loop, core::os_socket_t client_fd,
                                            Protocol protocols, std::string_view h1_alt_svc, std::string_view h2_alt_svc,
-                                           v1::FastH1ConnList& fast_conns);
+                                           v1::FastH1ConnList& fast_conns, v2::FastH2ConnList& fast_h2_conns);
     core::Task<void> accept_loop(core::EventLoop& loop, core::os_socket_t listen_fd,
-                                 Protocol protocols, std::string h1_alt_svc, std::string h2_alt_svc,
-                                 v1::FastH1ConnList& fast_conns, const v1::FastH1Callbacks& fast_cbs);
+                                 Protocol protocols, std::string_view h1_alt_svc, std::string_view h2_alt_svc,
+                                 v1::FastH1ConnList& fast_conns, v2::FastH2ConnList& fast_h2_conns,
+                                 const v1::FastH1Callbacks& fast_cbs);
     core::os_socket_t create_listen_socket(uint16_t port, const std::string& host);
     void run_event_loop(const std::vector<ListenerConfig>& active_listeners,
                         std::optional<int> cpu_core,

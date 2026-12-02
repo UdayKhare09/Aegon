@@ -104,12 +104,14 @@ public:
     }
 
     Response& body(std::string b) {
+        clear_file();
         body_ = std::move(b);
         body_view_ = {};
         return *this;
     }
 
     Response& body_view(std::string_view bv) noexcept {
+        clear_file();
         body_view_ = bv;
         body_.clear();
         return *this;
@@ -121,6 +123,7 @@ public:
      * into the same memory are covered by the same owner.
      */
     Response& body_shared(std::shared_ptr<const void> owner, std::string_view bv) noexcept {
+        clear_file();
         body_owner_ = std::move(owner);
         body_view_ = bv;
         body_.clear();
@@ -134,19 +137,32 @@ public:
     }
 
     [[nodiscard]] std::string& body_storage() noexcept {
+        clear_file();
         body_view_ = {};
         return body_;
     }
 
     Response& text(std::string_view t) {
-        headers_.set("Content-Type", "text/plain");
+        clear_file();
+        if (headers_.empty()) {
+            headers_.add_raw("Content-Type", "text/plain");
+            headers_.mark_flag(HeaderMap::FLAG_CONTENT_TYPE);
+        } else {
+            headers_.set("Content-Type", "text/plain");
+        }
         body_view_ = {};
         body_.assign(t);
         return *this;
     }
 
     Response& json(std::string_view j) {
-        headers_.set("Content-Type", "application/json");
+        clear_file();
+        if (headers_.empty()) {
+            headers_.add_raw("Content-Type", "application/json");
+            headers_.mark_flag(HeaderMap::FLAG_CONTENT_TYPE);
+        } else {
+            headers_.set("Content-Type", "application/json");
+        }
         body_view_ = {};
         body_.assign(j);
         return *this;
@@ -155,7 +171,13 @@ public:
     template <typename T>
         requires (!std::is_convertible_v<T, std::string_view>)
     Response& json(const T& val) {
-        headers_.set("Content-Type", "application/json");
+        clear_file();
+        if (headers_.empty()) {
+            headers_.add_raw("Content-Type", "application/json");
+            headers_.mark_flag(HeaderMap::FLAG_CONTENT_TYPE);
+        } else {
+            headers_.set("Content-Type", "application/json");
+        }
         body_view_ = {};
         body_.clear();
         (void)glz::write_json(val, body_);
@@ -163,6 +185,7 @@ public:
     }
 
     Response& html(std::string_view h) {
+        clear_file();
         headers_.set("Content-Type", "text/html; charset=utf-8");
         body_view_ = {};
         body_.assign(h);
@@ -231,6 +254,18 @@ public:
     [[nodiscard]] const std::string& file_path() const noexcept { return file_path_; }
     [[nodiscard]] std::shared_ptr<storage::File> file_handle() const noexcept { return file_handle_; }
     [[nodiscard]] size_t file_size() const noexcept { return file_size_; }
+
+    Response& clear_file() noexcept {
+        is_file_ = false;
+        file_size_ = 0;
+        if (!file_path_.empty()) {
+            file_path_.clear();
+        }
+        if (file_handle_) {
+            file_handle_.reset();
+        }
+        return *this;
+    }
 
 
     Response& chunked() {

@@ -3,6 +3,7 @@
 #include "storage/FileStream.h"
 #include <iostream>
 #include <fstream>
+#include <atomic>
 #include <cassert>
 #include <string>
 #include <thread>
@@ -44,8 +45,10 @@ int main() {
         std::cout << "[Test 1] Testing Plaintext HTTP/1.1 and HTTP/2 (h2c) file serving...\n";
         uint16_t port = 19780;
         Router router;
+        std::atomic<int> sync_path_calls{0};
         
-        router.get("/file/path", [test_file](Context& ctx) {
+        router.get("/file/path", [test_file, &sync_path_calls](Context& ctx) {
+            sync_path_calls.fetch_add(1, std::memory_order_relaxed);
             ctx.send_file(test_file, "application/octet-stream");
         });
 
@@ -94,7 +97,7 @@ int main() {
             std::cout << "  -> PASS: HTTP/1.1 Plaintext file serving (pre-opened File handle)\n";
         }
 
-        // HTTP/2 Cleartext (h2c)
+        // HTTP/2 Cleartext (h2c) path-based
         {
             std::string cmd = "curl -s --http2-prior-knowledge http://127.0.0.1:" + std::to_string(port) + "/file/path";
             FILE* fp = popen(cmd.c_str(), "r");
@@ -108,7 +111,25 @@ int main() {
             pclose(fp);
             TEST_CHECK(resp.size() == TEST_FILE_SIZE);
             TEST_CHECK(resp == expected_data);
-            std::cout << "  -> PASS: HTTP/2 Cleartext (h2c) file serving\n";
+            TEST_CHECK(sync_path_calls.load(std::memory_order_relaxed) == 2); // 1 from H1 + 1 from H2c
+            std::cout << "  -> PASS: HTTP/2 Cleartext (h2c) file serving (single invocation)\n";
+        }
+
+        // HTTP/2 Cleartext (h2c) async pre-opened File handle
+        {
+            std::string cmd = "curl -s --http2-prior-knowledge http://127.0.0.1:" + std::to_string(port) + "/file/handle";
+            FILE* fp = popen(cmd.c_str(), "r");
+            TEST_CHECK(fp != nullptr);
+            std::string resp;
+            char buf[4096];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+                resp.append(buf, n);
+            }
+            pclose(fp);
+            TEST_CHECK(resp.size() == TEST_FILE_SIZE);
+            TEST_CHECK(resp == expected_data);
+            std::cout << "  -> PASS: HTTP/2 Cleartext (h2c) async File handle serving\n";
         }
 
         server.stop();
@@ -170,6 +191,23 @@ int main() {
             TEST_CHECK(resp.size() == TEST_FILE_SIZE);
             TEST_CHECK(resp == expected_data);
             std::cout << "  -> PASS: HTTP/2 TLS file streaming via aegon_storage\n";
+        }
+
+        // HTTP/2 TLS async pre-opened File handle
+        {
+            std::string cmd = "curl -k -s --http2 https://127.0.0.1:" + std::to_string(port) + "/file/handle";
+            FILE* fp = popen(cmd.c_str(), "r");
+            TEST_CHECK(fp != nullptr);
+            std::string resp;
+            char buf[4096];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+                resp.append(buf, n);
+            }
+            pclose(fp);
+            TEST_CHECK(resp.size() == TEST_FILE_SIZE);
+            TEST_CHECK(resp == expected_data);
+            std::cout << "  -> PASS: HTTP/2 TLS async File handle streaming\n";
         }
 
         // HTTP/3 QUIC

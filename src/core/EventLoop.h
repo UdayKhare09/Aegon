@@ -69,8 +69,15 @@ public:
         return running_.load(std::memory_order_relaxed);
     }
 
+    // Monotonic per-thread loop wakeup epoch (0 outside EventLoop::run()).
+    [[nodiscard]] static uint64_t loop_epoch() noexcept {
+        return tls_loop_epoch_;
+    }
+
 private:
     void drain_post_queue();
+
+    static inline thread_local uint64_t tls_loop_epoch_{0};
 
     BufferPool                buffer_pool_;
     std::unique_ptr<IoEngine> engine_;

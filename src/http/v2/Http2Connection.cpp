@@ -18,6 +18,162 @@ namespace aegon::http::v2 {
 
 namespace {
 
+constexpr size_t MAX_WORKER_H2_STREAM_POOL = 1024;
+thread_local std::vector<std::unique_ptr<Http2Stream>> tls_h2_stream_pool;
+
+// Thread-local nghttp2 slab allocator for <= 512B blocks (nghttp2_stream, outbound items, etc.)
+struct Nghttp2SlabPool {
+    static constexpr uint32_t kMagic = 0xAE602B01U;
+    static constexpr size_t kClasses[4] = {64, 128, 256, 512};
+    static constexpr size_t kMaxFreePerClass = 2048;
+
+    struct alignas(16) Header {
+        Nghttp2SlabPool* owner;
+        uint32_t magic;
+        uint32_t user_size;
+        uint8_t cls;
+        uint8_t pad[7];
+    };
+    static_assert(sizeof(Header) == 32 || sizeof(Header) == 24 || sizeof(Header) == 16);
+
+    bool alive{true};
+    std::array<std::vector<Header*>, 4> free_lists{};
+
+    ~Nghttp2SlabPool() {
+        alive = false;
+        for (auto& list : free_lists) {
+            for (Header* h : list) {
+                std::free(h);
+            }
+            list.clear();
+        }
+    }
+
+    static uint8_t size_to_class(size_t sz) noexcept {
+        const size_t need = sz + sizeof(Header);
+        if (need <= 64) return 0;
+        if (need <= 128) return 1;
+        if (need <= 256) return 2;
+        if (need <= 512) return 3;
+        return 255;
+    }
+
+    void* alloc(size_t sz) noexcept {
+        const uint8_t cls = size_to_class(sz);
+        Header* h = nullptr;
+        if (alive && cls < 4 && !free_lists[cls].empty()) {
+            h = free_lists[cls].back();
+            free_lists[cls].pop_back();
+        } else {
+            const size_t total = (cls < 4) ? kClasses[cls] : (sizeof(Header) + sz);
+            h = static_cast<Header*>(std::malloc(total));
+            if (!h) return nullptr;
+        }
+        h->owner = this;
+        h->magic = kMagic;
+        h->user_size = static_cast<uint32_t>(std::min<size_t>(sz, UINT32_MAX));
+        h->cls = cls;
+        return h + 1;
+    }
+
+    void dealloc(void* ptr) noexcept {
+        if (!ptr) return;
+        Header* h = static_cast<Header*>(ptr) - 1;
+        if (h->magic == kMagic && h->owner == this && alive && h->cls < 4 &&
+            free_lists[h->cls].size() < kMaxFreePerClass) {
+            free_lists[h->cls].push_back(h);
+            return;
+        }
+        std::free(h);
+    }
+
+    void* realloc_blk(void* ptr, size_t new_sz) noexcept {
+        if (!ptr) return alloc(new_sz);
+        if (new_sz == 0) {
+            dealloc(ptr);
+            return nullptr;
+        }
+        Header* h = static_cast<Header*>(ptr) - 1;
+        if (h->magic == kMagic && h->cls < 4 && sizeof(Header) + new_sz <= kClasses[h->cls]) {
+            h->user_size = static_cast<uint32_t>(new_sz);
+            return ptr;
+        }
+        void* np = alloc(new_sz);
+        if (!np) return nullptr;
+        const size_t copy_sz = std::min<size_t>(h->user_size, new_sz);
+        if (copy_sz > 0) std::memcpy(np, ptr, copy_sz);
+        dealloc(ptr);
+        return np;
+    }
+};
+
+thread_local Nghttp2SlabPool tls_ng_slab;
+
+void* ng_malloc_cb(size_t size, void*) {
+    return tls_ng_slab.alloc(size);
+}
+void ng_free_cb(void* ptr, void*) {
+    tls_ng_slab.dealloc(ptr);
+}
+void* ng_calloc_cb(size_t nmemb, size_t size, void*) {
+    if (nmemb != 0 && size > SIZE_MAX / nmemb) return nullptr;
+    size_t tot = nmemb * size;
+    void* p = tls_ng_slab.alloc(tot);
+    if (p && tot > 0) std::memset(p, 0, tot);
+    return p;
+}
+void* ng_realloc_cb(void* ptr, size_t size, void*) {
+    return tls_ng_slab.realloc_blk(ptr, size);
+}
+
+nghttp2_mem* worker_nghttp2_mem() noexcept {
+    static nghttp2_mem mem{
+        nullptr,
+        ng_malloc_cb,
+        ng_free_cb,
+        ng_calloc_cb,
+        ng_realloc_cb
+    };
+    return &mem;
+}
+
+std::string_view static_lower_header_name(std::string_view name) noexcept {
+    switch (name.size()) {
+        case 4:
+            if (name == "ETag" || name == "etag") return "etag";
+            if (name == "Vary" || name == "vary") return "vary";
+            if (name == "Date" || name == "date") return "date";
+            if (name == "Host" || name == "host") return "host";
+            break;
+        case 5:
+            if (name == "Allow" || name == "allow") return "allow";
+            break;
+        case 6:
+            if (name == "Server" || name == "server") return "server";
+            break;
+        case 8:
+            if (name == "Location" || name == "location") return "location";
+            break;
+        case 12:
+            if (name == "Content-Type" || name == "content-type") return "content-type";
+            break;
+        case 13:
+            if (name == "Last-Modified" || name == "last-modified") return "last-modified";
+            if (name == "Cache-Control" || name == "cache-control") return "cache-control";
+            if (name == "Accept-Ranges" || name == "accept-ranges") return "accept-ranges";
+            break;
+        case 14:
+            if (name == "Content-Length" || name == "content-length") return "content-length";
+            break;
+        case 16:
+            if (name == "Content-Encoding" || name == "content-encoding") return "content-encoding";
+            break;
+        default:
+            break;
+    }
+    return {};
+}
+
 int on_header_cb(nghttp2_session*, const nghttp2_frame* frame,
                  const uint8_t* name, size_t namelen,
                  const uint8_t* value, size_t valuelen,
@@ -72,11 +228,26 @@ void Http2Stream::recycle(int32_t id) noexcept {
     req.reset();
     req.set_version(HttpVersion::Http2);
     res.reset();
-    path_storage.clear();
-    query_storage.clear();
+    if (res.body_storage().capacity() > 65536) {
+        std::string{}.swap(res.body_storage());
+    }
+    if (path_storage.capacity() > 4096) {
+        std::string{}.swap(path_storage);
+    } else {
+        path_storage.clear();
+    }
+    if (query_storage.capacity() > 4096) {
+        std::string{}.swap(query_storage);
+    } else {
+        query_storage.clear();
+    }
     inline_arena_used = 0;
-    header_storage.clear();
-    body_accum.clear();
+    if (header_storage) header_storage->clear();
+    if (body_accum.capacity() > 65536) {
+        std::string{}.swap(body_accum);
+    } else {
+        body_accum.clear();
+    }
     body_offset = 0;
     headers_total_size = 0;
     error_status = StatusCode::Ok;
@@ -84,10 +255,10 @@ void Http2Stream::recycle(int32_t id) noexcept {
     response_submitted = false;
     reset = false;
     trailers_submitted = false;
-    sse_frames.clear();
+    if (sse_frames) sse_frames->clear();
     is_sse = false;
     sse_eof = false;
-    grpc_frames.clear();
+    if (grpc_frames) grpc_frames->clear();
     is_grpc_stream = false;
     grpc_eof = false;
     grpc_inbound.reset();
@@ -98,6 +269,14 @@ void Http2Stream::recycle(int32_t id) noexcept {
     file_offset = 0;
     is_file = false;
     file_eof = false;
+}
+
+FlatStreamMap::~FlatStreamMap() {
+    for (size_t i = 0; i < cap_; ++i) {
+        if (slots_[i].sid > 0) {
+            delete slots_[i].val;
+        }
+    }
 }
 
 void Http2Stream::cleanup_mmap() noexcept {
@@ -133,7 +312,7 @@ Http2Connection::Http2Connection(core::EventLoop& loop, core::os_socket_t client
     nghttp2_option_set_stream_reset_rate_limit(option, 1000, 33);  // CVE-2023-44487 Rapid Reset
     nghttp2_option_set_glitch_rate_limit(option, 1000, 33);        // Malformed frames flood
 
-    nghttp2_session_server_new2(&session_, callbacks, this, option);
+    nghttp2_session_server_new3(&session_, callbacks, this, option, worker_nghttp2_mem());
     nghttp2_option_del(option);
     nghttp2_session_callbacks_del(callbacks);
 }
@@ -145,24 +324,37 @@ Http2Connection::~Http2Connection() {
     }
 }
 
-Http2Stream* Http2Connection::get_or_create_stream(int32_t stream_id) {
-    auto it = streams_.find(stream_id);
-    if (it == streams_.end()) {
-        std::unique_ptr<Http2Stream> stream;
-        if (!stream_pool_.empty()) {
-            stream = std::move(stream_pool_.back());
-            stream_pool_.pop_back();
-            stream->recycle(stream_id);
-        } else {
-            stream = std::make_unique<Http2Stream>();
-            stream->stream_id = stream_id;
-            stream->req.set_version(HttpVersion::Http2);
-        }
-        auto* ptr = stream.get();
-        streams_.emplace(stream_id, std::move(stream));
-        return ptr;
+Http2Stream* Http2Connection::find_stream(int32_t stream_id) const noexcept {
+    if (stream_id == last_sid_ && last_stream_) [[likely]] {
+        return last_stream_;
     }
-    return it->second.get();
+    Http2Stream* s = streams_.find(stream_id);
+    if (s) {
+        last_sid_ = stream_id;
+        last_stream_ = s;
+    }
+    return s;
+}
+
+Http2Stream* Http2Connection::get_or_create_stream(int32_t stream_id) {
+    if (auto* existing = find_stream(stream_id)) {
+        return existing;
+    }
+    Http2Stream* ptr = nullptr;
+    if (!tls_h2_stream_pool.empty()) {
+        auto u = std::move(tls_h2_stream_pool.back());
+        tls_h2_stream_pool.pop_back();
+        ptr = u.release();
+        ptr->recycle(stream_id);
+    } else {
+        ptr = new Http2Stream();
+        ptr->stream_id = stream_id;
+        ptr->req.set_version(HttpVersion::Http2);
+    }
+    streams_.insert(stream_id, ptr);
+    last_sid_ = stream_id;
+    last_stream_ = ptr;
+    return ptr;
 }
 
 int Http2Connection::on_header(const nghttp2_frame* frame, const uint8_t* name, size_t namelen,
@@ -177,16 +369,16 @@ int Http2Connection::on_header(const nghttp2_frame* frame, const uint8_t* name, 
         return 0;
     }
 
-    if (streams_.find(sid) == streams_.end()) {
+    Http2Stream* stream = find_stream(sid);
+    if (!stream) {
         if (sid <= max_remote_stream_id_) {
             nghttp2_session_terminate_session(session_, NGHTTP2_PROTOCOL_ERROR);
             closed_ = true;
             return NGHTTP2_ERR_CALLBACK_FAILURE;
         }
         max_remote_stream_id_ = sid;
+        stream = get_or_create_stream(sid);
     }
-
-    auto* stream = get_or_create_stream(sid);
     if (stream->request_complete) {
         stream->reset = true;
         nghttp2_submit_rst_stream(session_, NGHTTP2_FLAG_NONE, sid, NGHTTP2_STREAM_CLOSED);
@@ -203,34 +395,56 @@ int Http2Connection::on_header(const nghttp2_frame* frame, const uint8_t* name, 
         stream->error_status = StatusCode::RequestHeaderFieldsTooLarge;
     }
 
+    if (namelen >= 2 && n[0] == ':') {
+        if (n == ":method") {
+            if (v == "GET") {
+                stream->req.set_method(Method::GET);
+                return 0;
+            }
+            if (v == "POST") {
+                stream->req.set_method(Method::POST);
+                return 0;
+            }
+            if (!core::simd::SimdString::validate_h2_h3_header_value(v)) {
+                return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+            }
+            stream->req.set_method(string_to_method(v));
+        } else if (n == ":path") {
+            if (!core::simd::SimdString::validate_h2_h3_header_value(v)) {
+                return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+            }
+            std::string_view p, q;
+            if (!parse_path_header(v, stream->req.method(), p, q, stream->error_status, config_.limits.max_uri_length)) {
+                return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+            }
+            stream->path_storage.assign(p.data(), p.size());
+            stream->query_storage.assign(q.data(), q.size());
+            stream->req.set_path(stream->path_storage);
+            stream->req.set_query(stream->query_storage);
+        } else if (n == ":authority") {
+            if (!core::simd::SimdString::validate_h2_h3_header_value(v) || v.find('@') != std::string_view::npos) {
+                return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+            }
+            stream->add_static_lower_header("host", v);
+        } else if (n == ":scheme") {
+            if (v != "https" && v != "http" && !core::simd::SimdString::validate_h2_h3_header_value(v)) {
+                return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+            }
+        } else {
+            if (!core::simd::SimdString::validate_h2_h3_header_value(v)) {
+                return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+            }
+        }
+        return 0;
+    }
+
     if (!core::simd::SimdString::validate_h2_h3_header_value(v)) {
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     }
-
-    if (n == ":method") {
-        stream->req.set_method(string_to_method(v));
-    } else if (n == ":path") {
-        std::string_view p, q;
-        if (!parse_path_header(v, stream->req.method(), p, q, stream->error_status, config_.limits.max_uri_length)) {
-            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
-        }
-        stream->path_storage.assign(p.data(), p.size());
-        stream->query_storage.assign(q.data(), q.size());
-        stream->req.set_path(stream->path_storage);
-        stream->req.set_query(stream->query_storage);
-    } else if (n == ":authority") {
-        if (v.find('@') != std::string_view::npos) {
-            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
-        }
-        stream->add_header("Host", v);
-    } else if (n.starts_with(':')) {
-        // Other pseudo headers (:scheme, etc.)
-    } else {
-        if (!validate_request_header(n, v, stream->error_status, config_.limits.max_body_size)) {
-            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE; // RFC 9113 §8.2.1 malformed content-length -> PROTOCOL_ERROR
-        }
-        stream->add_header(n, v);
+    if (!validate_request_header(n, v, stream->error_status, config_.limits.max_body_size)) {
+        return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE; // RFC 9113 §8.2.1 malformed content-length -> PROTOCOL_ERROR
     }
+    stream->add_header(n, v);
 
     return 0;
 }
@@ -265,9 +479,8 @@ int Http2Connection::on_frame_recv(const nghttp2_frame* frame) {
         if ((frame->hd.flags & NGHTTP2_FLAG_PRIORITY) &&
             frame->headers.pri_spec.stream_id == frame->hd.stream_id) {
             nghttp2_submit_rst_stream(session_, NGHTTP2_FLAG_NONE, frame->hd.stream_id, NGHTTP2_PROTOCOL_ERROR);
-            auto it = streams_.find(frame->hd.stream_id);
-            if (it != streams_.end()) {
-                it->second->reset = true;
+            if (auto* s = find_stream(frame->hd.stream_id)) {
+                s->reset = true;
             }
         }
         auto* stream = get_or_create_stream(frame->hd.stream_id);
@@ -310,15 +523,13 @@ int Http2Connection::on_frame_recv(const nghttp2_frame* frame) {
             closed_ = true;
         } else if (frame->priority.pri_spec.stream_id == frame->hd.stream_id) {
             nghttp2_submit_rst_stream(session_, NGHTTP2_FLAG_NONE, frame->hd.stream_id, NGHTTP2_PROTOCOL_ERROR);
-            auto it = streams_.find(frame->hd.stream_id);
-            if (it != streams_.end()) {
-                it->second->reset = true;
+            if (auto* s = find_stream(frame->hd.stream_id)) {
+                s->reset = true;
             }
         }
     } else if (frame->hd.type == NGHTTP2_RST_STREAM) {
-        auto it = streams_.find(frame->hd.stream_id);
-        if (it != streams_.end()) {
-            it->second->reset = true;
+        if (auto* s = find_stream(frame->hd.stream_id)) {
+            s->reset = true;
         }
         // CVE-2023-44487: Rapid Reset Attack mitigation
         ++rst_count_;
@@ -353,9 +564,8 @@ int Http2Connection::on_invalid_frame_recv(const nghttp2_frame* frame, int lib_e
     last_error_code_ = error_code;
 
     if (frame->hd.stream_id != 0) {
-        auto it = streams_.find(frame->hd.stream_id);
-        if (it != streams_.end()) {
-            it->second->reset = true;
+        if (auto* s = find_stream(frame->hd.stream_id)) {
+            s->reset = true;
         }
         if (error_code == NGHTTP2_FLOW_CONTROL_ERROR) {
             auto rst = make_rst_frame(frame->hd.stream_id, NGHTTP2_FLOW_CONTROL_ERROR);
@@ -375,46 +585,49 @@ int Http2Connection::on_invalid_frame_recv(const nghttp2_frame* frame, int lib_e
 
 int Http2Connection::on_stream_close(int32_t stream_id, uint32_t) {
     closed_stream_ids_.insert(stream_id);
-    auto it = streams_.find(stream_id);
-    if (it != streams_.end()) {
-        if (stream_pool_.size() < 256) {
-            it->second->cleanup_mmap();
-            stream_pool_.push_back(std::move(it->second));
+    if (last_sid_ == stream_id) {
+        last_sid_ = -1;
+        last_stream_ = nullptr;
+    }
+    if (Http2Stream* s = streams_.erase(stream_id)) {
+        s->cleanup_mmap();
+        if (tls_h2_stream_pool.size() < MAX_WORKER_H2_STREAM_POOL) {
+            tls_h2_stream_pool.emplace_back(s);
+        } else {
+            delete s;
         }
-        streams_.erase(it);
     }
     return 0;
 }
 
 ssize_t Http2Connection::on_data_source_read(int32_t stream_id, uint8_t* buf, size_t length, uint32_t* data_flags) {
-    auto it = streams_.find(stream_id);
-    if (it == streams_.end()) {
+    auto* stream = find_stream(stream_id);
+    if (!stream) {
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     }
 
-    auto* stream = it->second.get();
     if (stream->reset || closed_stream_ids_.contains(stream_id)) {
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     }
 
     // SSE streaming path: drain from queued frames
     if (stream->is_sse) {
-        if (stream->sse_frames.empty()) {
+        if (!stream->sse_frames || stream->sse_frames->empty()) {
             if (stream->sse_eof) {
                 *data_flags |= NGHTTP2_DATA_FLAG_EOF;
                 return 0;
             }
             return NGHTTP2_ERR_DEFERRED;  // no data yet — will be resumed by push_sse_frame
         }
-        auto& frame = stream->sse_frames.front();
+        auto& frame = stream->sse_frames->front();
         size_t to_copy = std::min(frame.size(), length);
         std::memcpy(buf, frame.data(), to_copy);
         if (to_copy == frame.size()) {
-            stream->sse_frames.pop_front();
+            stream->sse_frames->pop_front();
         } else {
             frame.erase(0, to_copy);
         }
-        if (stream->sse_frames.empty() && stream->sse_eof) {
+        if (stream->sse_frames->empty() && stream->sse_eof) {
             *data_flags |= NGHTTP2_DATA_FLAG_EOF;
         }
         return static_cast<ssize_t>(to_copy);
@@ -422,7 +635,7 @@ ssize_t Http2Connection::on_data_source_read(int32_t stream_id, uint8_t* buf, si
 
     // gRPC streaming path: drain from queued frames
     if (stream->is_grpc_stream) {
-        if (stream->grpc_frames.empty()) {
+        if (!stream->grpc_frames || stream->grpc_frames->empty()) {
             if (stream->grpc_eof) {
                 if (stream->res.has_trailers() && !stream->trailers_submitted) {
                     *data_flags |= (NGHTTP2_DATA_FLAG_EOF | NGHTTP2_DATA_FLAG_NO_END_STREAM);
@@ -434,15 +647,15 @@ ssize_t Http2Connection::on_data_source_read(int32_t stream_id, uint8_t* buf, si
             }
             return NGHTTP2_ERR_DEFERRED;
         }
-        auto& frame = stream->grpc_frames.front();
+        auto& frame = stream->grpc_frames->front();
         size_t to_copy = std::min(frame.size(), length);
         std::memcpy(buf, frame.data(), to_copy);
         if (to_copy == frame.size()) {
-            stream->grpc_frames.pop_front();
+            stream->grpc_frames->pop_front();
         } else {
             frame.erase(0, to_copy);
         }
-        if (stream->grpc_frames.empty() && stream->grpc_eof) {
+        if (stream->grpc_frames->empty() && stream->grpc_eof) {
             if (stream->res.has_trailers() && !stream->trailers_submitted) {
                 *data_flags |= (NGHTTP2_DATA_FLAG_EOF | NGHTTP2_DATA_FLAG_NO_END_STREAM);
                 submit_trailers(stream);
@@ -565,34 +778,35 @@ void Http2Connection::submit_trailers(Http2Stream* stream) {
     }
 }
 
-void Http2Connection::submit_response(Http2Stream* stream) {
-    char status_buf[16];
-    auto [p_status, _s] = std::to_chars(status_buf, status_buf + sizeof(status_buf), static_cast<uint16_t>(stream->res.status()));
-    size_t status_len = static_cast<size_t>(p_status - status_buf);
-
-    char cl_buf[32];
-    size_t content_len = stream->res.has_file() ? stream->res.file_size() : stream->res.body().size();
-    auto [p_cl, _c] = std::to_chars(cl_buf, cl_buf + sizeof(cl_buf), content_len);
-    size_t cl_len = static_cast<size_t>(p_cl - cl_buf);
+void Http2Connection::submit_response_headers(Http2Stream* stream, bool include_content_length,
+                                              bool include_trailers, bool with_data_provider) {
+    std::string_view status_sv;
+    if (stream->res.status() == StatusCode::Ok) {
+        status_sv = "200";
+    } else {
+        auto [p_status, _s] = std::to_chars(stream->status_buf, stream->status_buf + sizeof(stream->status_buf),
+                                             static_cast<uint16_t>(stream->res.status()));
+        status_sv = {stream->status_buf, static_cast<size_t>(p_status - stream->status_buf)};
+    }
 
     std::array<nghttp2_nv, 16> nva_stack;
     std::vector<nghttp2_nv> nva_heap;
     nghttp2_nv* nva_ptr = nva_stack.data();
     size_t nva_count = 0;
 
-    auto push_nv = [&](const uint8_t* name, size_t namelen, const uint8_t* val, size_t vallen) {
+    auto push_nv = [&](const uint8_t* name, size_t namelen, const uint8_t* val, size_t vallen, uint8_t flags) {
         nghttp2_nv nv{
             .name = const_cast<uint8_t*>(name),
             .value = const_cast<uint8_t*>(val),
             .namelen = namelen,
             .valuelen = vallen,
-            .flags = NGHTTP2_NV_FLAG_NONE
+            .flags = flags
         };
         if (nva_count < nva_stack.size() && nva_heap.empty()) {
             nva_stack[nva_count++] = nv;
         } else {
             if (nva_heap.empty()) {
-                nva_heap.reserve(16 + stream->res.headers().size() + stream->res.trailers().size());
+                nva_heap.reserve(16 + stream->res.headers().size() + (include_trailers ? stream->res.trailers().size() : 0));
                 for (size_t i = 0; i < nva_count; ++i) {
                     nva_heap.push_back(nva_stack[i]);
                 }
@@ -604,160 +818,109 @@ void Http2Connection::submit_response(Http2Stream* stream) {
     };
 
     push_nv(reinterpret_cast<const uint8_t*>(":status"), 7,
-            reinterpret_cast<const uint8_t*>(status_buf), status_len);
+            reinterpret_cast<const uint8_t*>(status_sv.data()), status_sv.size(),
+            NGHTTP2_NV_FLAG_NO_COPY_NAME | NGHTTP2_NV_FLAG_NO_COPY_VALUE);
 
-    // Trailers-only response (e.g. gRPC immediate error / rejection)
-    if (stream->res.is_trailers_only()) {
-        std::vector<std::string> lower_names;
-        for (const auto& h : stream->res.headers()) {
-            if (is_hop_by_hop_header(h.name)) continue;
-            if (is_all_lower_ascii(h.name)) {
-                push_nv(reinterpret_cast<const uint8_t*>(h.name.data()), h.name.size(),
-                        reinterpret_cast<const uint8_t*>(h.value.data()), h.value.size());
-            } else {
-                if (lower_names.capacity() == 0) lower_names.reserve(stream->res.headers().size() + stream->res.trailers().size());
-                lower_names.push_back(to_lower_ascii(h.name));
-                const auto& ln = lower_names.back();
-                push_nv(reinterpret_cast<const uint8_t*>(ln.data()), ln.size(),
-                        reinterpret_cast<const uint8_t*>(h.value.data()), h.value.size());
-            }
-        }
-        for (const auto& t : stream->res.trailers()) {
-            if (is_all_lower_ascii(t.name)) {
-                push_nv(reinterpret_cast<const uint8_t*>(t.name.data()), t.name.size(),
-                        reinterpret_cast<const uint8_t*>(t.value.data()), t.value.size());
-            } else {
-                if (lower_names.capacity() == 0) lower_names.reserve(stream->res.trailers().size());
-                lower_names.push_back(to_lower_ascii(t.name));
-                const auto& ln = lower_names.back();
-                push_nv(reinterpret_cast<const uint8_t*>(ln.data()), ln.size(),
-                        reinterpret_cast<const uint8_t*>(t.value.data()), t.value.size());
-            }
-        }
-        nghttp2_submit_response(session_, stream->stream_id, nva_ptr, nva_count, nullptr);
-        stream->response_submitted = true;
-        stream->trailers_submitted = true;
-        return;
-    }
-
-    if (!stream->res.has_trailers() && !should_suppress_content_length(stream->res.status()) && !stream->res.headers().contains("content-length")) {
+    const auto& hdrs = stream->res.headers();
+    if (include_content_length && !include_trailers &&
+        !should_suppress_content_length(stream->res.status()) && !hdrs.has_content_length()) {
+        size_t content_len = stream->res.has_file() ? stream->res.file_size() : stream->res.body().size();
+        auto [p_cl, _c] = std::to_chars(stream->cl_buf, stream->cl_buf + sizeof(stream->cl_buf), content_len);
+        size_t cl_len = static_cast<size_t>(p_cl - stream->cl_buf);
         push_nv(reinterpret_cast<const uint8_t*>("content-length"), 14,
-                reinterpret_cast<const uint8_t*>(cl_buf), cl_len);
+                reinterpret_cast<const uint8_t*>(stream->cl_buf), cl_len,
+                NGHTTP2_NV_FLAG_NO_COPY_NAME | NGHTTP2_NV_FLAG_NO_COPY_VALUE);
     }
 
-    if (!stream->res.headers().contains("date") && !stream->res.has_trailers() && static_cast<uint16_t>(stream->res.status()) >= 200) {
+    if (!hdrs.has_date() && !(include_content_length && stream->res.has_trailers()) &&
+        static_cast<uint16_t>(stream->res.status()) >= 200) {
         auto d = get_http_date();
         push_nv(reinterpret_cast<const uint8_t*>("date"), 4,
-                reinterpret_cast<const uint8_t*>(d.data()), d.size());
+                reinterpret_cast<const uint8_t*>(d.data()), d.size(),
+                NGHTTP2_NV_FLAG_NO_COPY_NAME);
     }
 
-    // Keep lowercased header names alive for nghttp2_nv pointers only if they contain uppercase chars
-    std::vector<std::string> lower_names;
+    char lower_arena[512];
+    size_t arena_used = 0;
+    std::vector<std::unique_ptr<std::string>> lower_overflow;
 
-    for (const auto& h : stream->res.headers()) {
-        if (is_hop_by_hop_header(h.name)) {
-            continue;
+    auto push_header_entry = [&](std::string_view name, std::string_view value) {
+        if (auto sl = static_lower_header_name(name); !sl.empty()) {
+            push_nv(reinterpret_cast<const uint8_t*>(sl.data()), sl.size(),
+                    reinterpret_cast<const uint8_t*>(value.data()), value.size(),
+                    NGHTTP2_NV_FLAG_NO_COPY_NAME | NGHTTP2_NV_FLAG_NO_COPY_VALUE);
+            return;
         }
-        if (is_all_lower_ascii(h.name)) {
-            push_nv(reinterpret_cast<const uint8_t*>(h.name.data()), h.name.size(),
-                    reinterpret_cast<const uint8_t*>(h.value.data()), h.value.size());
-        } else {
-            if (lower_names.capacity() == 0) {
-                lower_names.reserve(stream->res.headers().size());
+        if (is_all_lower_ascii(name)) {
+            push_nv(reinterpret_cast<const uint8_t*>(name.data()), name.size(),
+                    reinterpret_cast<const uint8_t*>(value.data()), value.size(),
+                    NGHTTP2_NV_FLAG_NO_COPY_NAME | NGHTTP2_NV_FLAG_NO_COPY_VALUE);
+            return;
+        }
+        if (arena_used + name.size() <= sizeof(lower_arena)) {
+            char* dst = lower_arena + arena_used;
+            for (size_t i = 0; i < name.size(); ++i) {
+                unsigned char c = static_cast<unsigned char>(name[i]);
+                dst[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
             }
-            lower_names.push_back(to_lower_ascii(h.name));
-            const auto& ln = lower_names.back();
-            push_nv(reinterpret_cast<const uint8_t*>(ln.data()), ln.size(),
-                    reinterpret_cast<const uint8_t*>(h.value.data()), h.value.size());
+            arena_used += name.size();
+            push_nv(reinterpret_cast<const uint8_t*>(dst), name.size(),
+                    reinterpret_cast<const uint8_t*>(value.data()), value.size(),
+                    NGHTTP2_NV_FLAG_NO_COPY_VALUE);
+            return;
+        }
+        lower_overflow.push_back(std::make_unique<std::string>(to_lower_ascii(name)));
+        const auto& ln = *lower_overflow.back();
+        push_nv(reinterpret_cast<const uint8_t*>(ln.data()), ln.size(),
+                reinterpret_cast<const uint8_t*>(value.data()), value.size(),
+                NGHTTP2_NV_FLAG_NO_COPY_VALUE);
+    };
+
+    bool saw_alt_svc = false;
+    for (const auto& h : hdrs) {
+        if (is_hop_by_hop_header(h.name)) continue;
+        if (!alt_svc_.empty() && h.name.size() == 7 && iequals(h.name, "alt-svc")) {
+            saw_alt_svc = true;
+        }
+        push_header_entry(h.name, h.value);
+    }
+
+    if (include_trailers) {
+        for (const auto& t : stream->res.trailers()) {
+            push_header_entry(t.name, t.value);
         }
     }
 
-    if (!alt_svc_.empty() && !stream->res.headers().contains("alt-svc")) {
+    if (!include_trailers && !alt_svc_.empty() && !saw_alt_svc) {
         push_nv(reinterpret_cast<const uint8_t*>("alt-svc"), 7,
-                reinterpret_cast<const uint8_t*>(alt_svc_.data()), alt_svc_.size());
+                reinterpret_cast<const uint8_t*>(alt_svc_.data()), alt_svc_.size(),
+                NGHTTP2_NV_FLAG_NO_COPY_NAME | NGHTTP2_NV_FLAG_NO_COPY_VALUE);
     }
 
-    nghttp2_data_provider prd;
-    prd.source.ptr = stream;
-    prd.read_callback = data_source_read_cb;
-
-    nghttp2_submit_response(session_, stream->stream_id, nva_ptr, nva_count, &prd);
+    if (with_data_provider) {
+        nghttp2_data_provider prd;
+        prd.source.ptr = stream;
+        prd.read_callback = data_source_read_cb;
+        nghttp2_submit_response(session_, stream->stream_id, nva_ptr, nva_count, &prd);
+    } else {
+        nghttp2_submit_response(session_, stream->stream_id, nva_ptr, nva_count, nullptr);
+    }
     stream->response_submitted = true;
+    if (include_trailers) {
+        stream->trailers_submitted = true;
+    }
+}
+
+void Http2Connection::submit_response(Http2Stream* stream) {
+    if (stream->res.is_trailers_only()) {
+        submit_response_headers(stream, false, true, false);
+        return;
+    }
+    submit_response_headers(stream, !stream->res.has_trailers(), false, true);
 }
 
 void Http2Connection::submit_sse_headers(Http2Stream* stream) {
-    // Same header building logic as submit_response but without content-length
-    // and with a deferred data provider (no EOF yet).
-    char status_buf[16];
-    auto [p_status, _s] = std::to_chars(status_buf, status_buf + sizeof(status_buf),
-                                         static_cast<uint16_t>(stream->res.status()));
-    size_t status_len = static_cast<size_t>(p_status - status_buf);
-
-    std::array<nghttp2_nv, 16> nva_stack;
-    std::vector<nghttp2_nv> nva_heap;
-    nghttp2_nv* nva_ptr = nva_stack.data();
-    size_t nva_count = 0;
-
-    auto push_nv = [&](const uint8_t* name, size_t namelen, const uint8_t* val, size_t vallen) {
-        nghttp2_nv nv{
-            .name = const_cast<uint8_t*>(name),
-            .value = const_cast<uint8_t*>(val),
-            .namelen = namelen,
-            .valuelen = vallen,
-            .flags = NGHTTP2_NV_FLAG_NONE
-        };
-        if (nva_count < nva_stack.size() && nva_heap.empty()) {
-            nva_stack[nva_count++] = nv;
-        } else {
-            if (nva_heap.empty()) {
-                nva_heap.reserve(16 + stream->res.headers().size());
-                for (size_t i = 0; i < nva_count; ++i) {
-                    nva_heap.push_back(nva_stack[i]);
-                }
-            }
-            nva_heap.push_back(nv);
-            nva_count = nva_heap.size();
-            nva_ptr = nva_heap.data();
-        }
-    };
-
-    push_nv(reinterpret_cast<const uint8_t*>(":status"), 7,
-            reinterpret_cast<const uint8_t*>(status_buf), status_len);
-
-    if (!stream->res.headers().contains("date") && static_cast<uint16_t>(stream->res.status()) >= 200) {
-        auto d = get_http_date();
-        push_nv(reinterpret_cast<const uint8_t*>("date"), 4,
-                reinterpret_cast<const uint8_t*>(d.data()), d.size());
-    }
-
-    std::vector<std::string> lower_names;
-    for (const auto& h : stream->res.headers()) {
-        if (is_hop_by_hop_header(h.name)) continue;
-        if (is_all_lower_ascii(h.name)) {
-            push_nv(reinterpret_cast<const uint8_t*>(h.name.data()), h.name.size(),
-                    reinterpret_cast<const uint8_t*>(h.value.data()), h.value.size());
-        } else {
-            if (lower_names.capacity() == 0) {
-                lower_names.reserve(stream->res.headers().size());
-            }
-            lower_names.push_back(to_lower_ascii(h.name));
-            const auto& ln = lower_names.back();
-            push_nv(reinterpret_cast<const uint8_t*>(ln.data()), ln.size(),
-                    reinterpret_cast<const uint8_t*>(h.value.data()), h.value.size());
-        }
-    }
-
-    if (!alt_svc_.empty() && !stream->res.headers().contains("alt-svc")) {
-        push_nv(reinterpret_cast<const uint8_t*>("alt-svc"), 7,
-                reinterpret_cast<const uint8_t*>(alt_svc_.data()), alt_svc_.size());
-    }
-
-    nghttp2_data_provider prd;
-    prd.source.ptr = stream;
-    prd.read_callback = data_source_read_cb;
-
-    nghttp2_submit_response(session_, stream->stream_id, nva_ptr, nva_count, &prd);
-    stream->response_submitted = true;
+    submit_response_headers(stream, false, false, true);
 }
 
 core::Task<void> Http2Connection::push_sse_frame(Http2Stream* stream, std::string frame) {
@@ -766,82 +929,16 @@ core::Task<void> Http2Connection::push_sse_frame(Http2Stream* stream, std::strin
         stream->is_sse = true;
         submit_sse_headers(stream);
     }
-    stream->sse_frames.push_back(std::move(frame));
+    if (!stream->sse_frames) {
+        stream->sse_frames = std::make_unique<std::deque<std::string>>();
+    }
+    stream->sse_frames->push_back(std::move(frame));
     nghttp2_session_resume_data(session_, stream->stream_id);
     co_await flush_outbound();
 }
 
 void Http2Connection::submit_grpc_headers(Http2Stream* stream) {
-    char status_buf[16];
-    auto [p_status, _s] = std::to_chars(status_buf, status_buf + sizeof(status_buf),
-                                         static_cast<uint16_t>(stream->res.status()));
-    size_t status_len = static_cast<size_t>(p_status - status_buf);
-
-    std::array<nghttp2_nv, 16> nva_stack;
-    std::vector<nghttp2_nv> nva_heap;
-    nghttp2_nv* nva_ptr = nva_stack.data();
-    size_t nva_count = 0;
-
-    auto push_nv = [&](const uint8_t* name, size_t namelen, const uint8_t* val, size_t vallen) {
-        nghttp2_nv nv{
-            .name = const_cast<uint8_t*>(name),
-            .value = const_cast<uint8_t*>(val),
-            .namelen = namelen,
-            .valuelen = vallen,
-            .flags = NGHTTP2_NV_FLAG_NONE
-        };
-        if (nva_count < nva_stack.size() && nva_heap.empty()) {
-            nva_stack[nva_count++] = nv;
-        } else {
-            if (nva_heap.empty()) {
-                nva_heap.reserve(16 + stream->res.headers().size());
-                for (size_t i = 0; i < nva_count; ++i) {
-                    nva_heap.push_back(nva_stack[i]);
-                }
-            }
-            nva_heap.push_back(nv);
-            nva_count = nva_heap.size();
-            nva_ptr = nva_heap.data();
-        }
-    };
-
-    push_nv(reinterpret_cast<const uint8_t*>(":status"), 7,
-            reinterpret_cast<const uint8_t*>(status_buf), status_len);
-
-    if (!stream->res.headers().contains("date") && static_cast<uint16_t>(stream->res.status()) >= 200) {
-        auto d = get_http_date();
-        push_nv(reinterpret_cast<const uint8_t*>("date"), 4,
-                reinterpret_cast<const uint8_t*>(d.data()), d.size());
-    }
-
-    std::vector<std::string> lower_names;
-    for (const auto& h : stream->res.headers()) {
-        if (is_hop_by_hop_header(h.name)) continue;
-        if (is_all_lower_ascii(h.name)) {
-            push_nv(reinterpret_cast<const uint8_t*>(h.name.data()), h.name.size(),
-                    reinterpret_cast<const uint8_t*>(h.value.data()), h.value.size());
-        } else {
-            if (lower_names.capacity() == 0) {
-                lower_names.reserve(stream->res.headers().size());
-            }
-            lower_names.push_back(to_lower_ascii(h.name));
-            const auto& ln = lower_names.back();
-            push_nv(reinterpret_cast<const uint8_t*>(ln.data()), ln.size(),
-                    reinterpret_cast<const uint8_t*>(h.value.data()), h.value.size());
-        }
-    }
-
-    if (!alt_svc_.empty() && !stream->res.headers().contains("alt-svc")) {
-        push_nv(reinterpret_cast<const uint8_t*>("alt-svc"), 7,
-                reinterpret_cast<const uint8_t*>(alt_svc_.data()), alt_svc_.size());
-    }
-
-    nghttp2_data_provider prd;
-    prd.source.ptr = stream;
-    prd.read_callback = data_source_read_cb;
-
-    nghttp2_submit_response(session_, stream->stream_id, nva_ptr, nva_count, &prd);
-    stream->response_submitted = true;
+    submit_response_headers(stream, false, false, true);
 }
 
 core::Task<void> Http2Connection::push_grpc_frame(Http2Stream* stream, std::string frame) {
@@ -850,7 +947,10 @@ core::Task<void> Http2Connection::push_grpc_frame(Http2Stream* stream, std::stri
         stream->is_grpc_stream = true;
         submit_grpc_headers(stream);
     }
-    stream->grpc_frames.push_back(std::move(frame));
+    if (!stream->grpc_frames) {
+        stream->grpc_frames = std::make_unique<std::deque<std::string>>();
+    }
+    stream->grpc_frames->push_back(std::move(frame));
     nghttp2_session_resume_data(session_, stream->stream_id);
     co_await flush_outbound();
 }
@@ -942,9 +1042,8 @@ core::Task<void> Http2Connection::dispatch_pending_requests() {
 
     for (int32_t sid : ready) {
         if (closed_stream_ids_.contains(sid)) continue;
-        auto it = streams_.find(sid);
-        if (it == streams_.end()) continue;
-        auto* stream = it->second.get();
+        auto* stream = find_stream(sid);
+        if (!stream) continue;
         if (stream->reset || stream->response_submitted || stream->dispatched) continue;
         stream->dispatched = true;
 
@@ -1209,8 +1308,8 @@ core::Task<bool> Http2Connection::feed_data(const void* data, size_t len) {
         } else if (hdr.type == FrameType::HEADERS) {
             if (hdr.stream_id % 2 == 1) {
                 const int32_t sid = static_cast<int32_t>(hdr.stream_id);
-                auto it = streams_.find(sid);
-                bool is_half_closed = (it != streams_.end() && it->second->request_complete);
+                auto* s = find_stream(sid);
+                bool is_half_closed = (s && s->request_complete);
                 bool is_batch_closed = (batch_closed_n > 0) && batch_contains(batch_closed, batch_closed_n, sid);
                 if (closed_stream_ids_.contains(sid) || is_half_closed || is_batch_closed) {
                     // RFC 7540 §5.1: receipt of HEADERS on closed stream MUST be STREAM_CLOSED
@@ -1221,7 +1320,7 @@ core::Task<bool> Http2Connection::feed_data(const void* data, size_t len) {
                     (void)co_await flush_outbound();
                     co_return false;
                 }
-                if (it == streams_.end() && hdr.stream_id <= static_cast<uint32_t>(max_remote_stream_id_)) {
+                if (!s && hdr.stream_id <= static_cast<uint32_t>(max_remote_stream_id_)) {
                     // RFC 7540 §5.1.1: unexpected stream identifier MUST be connection error PROTOCOL_ERROR
                     last_error_code_ = NGHTTP2_PROTOCOL_ERROR;
                     auto goaway = make_goaway_frame(static_cast<uint32_t>(max_remote_stream_id_), NGHTTP2_PROTOCOL_ERROR);
@@ -1230,7 +1329,7 @@ core::Task<bool> Http2Connection::feed_data(const void* data, size_t len) {
                     (void)co_await flush_outbound();
                     co_return false;
                 }
-                if (it == streams_.end()) {
+                if (!s) {
                     if (batch_opened_n < batch_opened.size()) {
                         batch_opened[batch_opened_n++] = sid;
                     } else {
@@ -1243,8 +1342,8 @@ core::Task<bool> Http2Connection::feed_data(const void* data, size_t len) {
             }
         } else if (hdr.type == FrameType::DATA) {
             const int32_t sid = static_cast<int32_t>(hdr.stream_id);
-            auto it = streams_.find(sid);
-            bool is_half_closed = (it != streams_.end() && it->second->request_complete);
+            auto* s = find_stream(sid);
+            bool is_half_closed = (s && s->request_complete);
             bool is_batch_closed = (batch_closed_n > 0) && batch_contains(batch_closed, batch_closed_n, sid);
             if (closed_stream_ids_.contains(sid) || is_half_closed || is_batch_closed) {
                 // RFC 7540 §5.1 & §6.1: DATA on closed stream MUST be stream error STREAM_CLOSED

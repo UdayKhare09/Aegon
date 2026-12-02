@@ -114,11 +114,21 @@ void EventLoop::run() {
 #endif
     struct LoopGuard {
         EventLoop* prev;
-        explicit LoopGuard(EventLoop* cur) noexcept : prev(t_current_loop) {
+        uint64_t   prev_epoch;
+        explicit LoopGuard(EventLoop* cur) noexcept
+            : prev(t_current_loop), prev_epoch(tls_loop_epoch_) {
             t_current_loop = cur;
+            if (!prev) {
+                static thread_local uint64_t tls_next_epoch{1};
+                tls_loop_epoch_ = tls_next_epoch++;
+                if (tls_loop_epoch_ == 0) tls_loop_epoch_ = tls_next_epoch++;
+            }
         }
         ~LoopGuard() {
             t_current_loop = prev;
+            if (!prev) {
+                tls_loop_epoch_ = prev_epoch;
+            }
         }
     } guard(this);
 
@@ -131,6 +141,7 @@ void EventLoop::run() {
         }
 
         engine_->submit_and_wait(1);
+        if (++tls_loop_epoch_ == 0) ++tls_loop_epoch_;
         engine_->process_completions();
         drain_post_queue();
         buffer_pool_.flush_returns();

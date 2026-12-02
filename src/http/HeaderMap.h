@@ -171,7 +171,7 @@ public:
 
     void clear() noexcept {
         size_ = 0;
-        heap_headers_.clear();
+        if (!heap_headers_.empty()) heap_headers_.clear();
         flags_ = FLAG_NONE;
     }
 

@@ -113,5 +113,18 @@ inline std::array<uint8_t, 13> make_rst_frame(uint32_t stream_id, uint32_t error
     return buf;
 }
 
+// Ids of recently closed streams. Client stream ids only increase, so a direct-mapped table
+// indexed by id holds the most recent ones and a newer stream evicts the oldest: O(1), no
+// allocation.
+struct RecentlyClosedStreams {
+    static constexpr size_t kSlots = 1024;
+    int32_t slots[kSlots]{};
+    void insert(int32_t id) noexcept { slots[(static_cast<uint32_t>(id) >> 1) & (kSlots - 1)] = id; }
+    [[nodiscard]] bool contains(int32_t id) const noexcept {
+        return id > 0 && slots[(static_cast<uint32_t>(id) >> 1) & (kSlots - 1)] == id;
+    }
+    void clear() noexcept { std::memset(slots, 0, sizeof(slots)); }
+};
+
 } // namespace aegon::http::v2
 

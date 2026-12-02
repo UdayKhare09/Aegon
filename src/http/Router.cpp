@@ -357,12 +357,26 @@ Router& Router::static_files(std::string_view prefix, std::string_view directory
                 res.status(StatusCode::NotModified);
             } else {
                 res.status(StatusCode::Ok);
-                res.header("Content-Type", blob->content_type);
-                if (!blob->encoding.empty()) res.header("Content-Encoding", blob->encoding);
             }
-            if (has_variants) res.header("Vary", "Accept-Encoding");
-            if (options.etag && !blob->etag.empty()) res.header("ETag", blob->etag);
-            if (options.last_modified && !blob->last_modified.empty()) res.header("Last-Modified", blob->last_modified);
+            if (res.headers().empty()) {
+                auto& hdrs = res.headers();
+                if (!not_modified) {
+                    hdrs.add_raw("Content-Type", blob->content_type);
+                    hdrs.mark_flag(HeaderMap::FLAG_CONTENT_TYPE);
+                    if (!blob->encoding.empty()) hdrs.add_raw("Content-Encoding", blob->encoding);
+                }
+                if (has_variants) hdrs.add_raw("Vary", "Accept-Encoding");
+                if (options.etag && !blob->etag.empty()) hdrs.add_raw("ETag", blob->etag);
+                if (options.last_modified && !blob->last_modified.empty()) hdrs.add_raw("Last-Modified", blob->last_modified);
+            } else {
+                if (!not_modified) {
+                    res.header("Content-Type", blob->content_type);
+                    if (!blob->encoding.empty()) res.header("Content-Encoding", blob->encoding);
+                }
+                if (has_variants) res.header("Vary", "Accept-Encoding");
+                if (options.etag && !blob->etag.empty()) res.header("ETag", blob->etag);
+                if (options.last_modified && !blob->last_modified.empty()) res.header("Last-Modified", blob->last_modified);
+            }
             if (options.cache_control) {
                 std::string cc = options.cache_control(e->rel, is_fallback);
                 if (!cc.empty()) res.set_header_owned("Cache-Control", std::move(cc));

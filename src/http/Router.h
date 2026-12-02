@@ -336,7 +336,7 @@ public:
      * `matched` must come from match() on this same request; nullptr means "match now".
      */
     [[nodiscard]] bool dispatch_sync(Request& req, Response& res, const ServiceRegistry* services, Context& ctx,
-                                     const Handler* matched) const {
+                                     const Handler* matched, std::exception_ptr* out_thrown = nullptr) const {
         (void)services;
         if (req.method() == Method::OPTIONS && req.path() == "*") [[unlikely]] {
             res.status(StatusCode::Ok).header("Allow", "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH").text("");
@@ -376,11 +376,15 @@ public:
                 }
                 return true;
             }
+            if (out_thrown) {
+                *out_thrown = std::current_exception();
+            }
             return false;
         }
     }
 
-    [[nodiscard]] bool dispatch_sync_or_match(Request& req, Response& res, Context& ctx, MatchResult& out_match) const {
+    [[nodiscard]] bool dispatch_sync_or_match(Request& req, Response& res, Context& ctx, MatchResult& out_match,
+                                              std::exception_ptr* out_thrown = nullptr) const {
         if (req.method() == Method::OPTIONS && req.path() == "*") [[unlikely]] {
             res.status(StatusCode::Ok).header("Allow", "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH").text("");
             return true;
@@ -419,7 +423,7 @@ public:
             return false;
         }
 
-        return dispatch_sync(req, res, ctx.services(), ctx, out_match.handler);
+        return dispatch_sync(req, res, ctx.services(), ctx, out_match.handler, out_thrown);
     }
 
     /**
@@ -546,38 +550,26 @@ public:
         }
 
         if (ex) {
-            if (error_handler_) {
-                std::exception_ptr err_handler_ex{nullptr};
-                try {
-                    co_await error_handler_(ctx, ex);
-                } catch (...) {
-                    err_handler_ex = std::current_exception();
-                }
+            co_await dispatch_error(ctx, std::move(ex));
+        }
+    }
 
-                if (err_handler_ex) {
-                    std::string detail = "Unknown error in custom error handler";
-                    try {
-                        std::rethrow_exception(err_handler_ex);
-                    } catch (const std::exception& inner) {
-                        detail = inner.what();
-                    } catch (...) {}
-                    if (ctx.is_grpc()) {
-                        ctx.res().status(StatusCode::Ok).header("content-type", "application/grpc").trailers_only(true);
-                        ctx.res().trailer("grpc-status", "13");
-                        ctx.res().set_trailer_owned("grpc-message", std::move(detail));
-                    } else {
-                        ctx.problem(StatusCode::InternalServerError, "Internal Server Error", detail);
-                    }
-                }
-            } else {
-                std::string detail = "An internal server error occurred.";
+    [[nodiscard]] core::Task<void> dispatch_error(Context& ctx, std::exception_ptr ex) const {
+        if (error_handler_) {
+            std::exception_ptr err_handler_ex{nullptr};
+            try {
+                co_await error_handler_(ctx, ex);
+            } catch (...) {
+                err_handler_ex = std::current_exception();
+            }
+
+            if (err_handler_ex) {
+                std::string detail = "Unknown error in custom error handler";
                 try {
-                    std::rethrow_exception(ex);
-                } catch (const std::exception& e) {
-                    detail = e.what();
-                } catch (...) {
-                    detail = "Unknown exception occurred.";
-                }
+                    std::rethrow_exception(err_handler_ex);
+                } catch (const std::exception& inner) {
+                    detail = inner.what();
+                } catch (...) {}
                 if (ctx.is_grpc()) {
                     ctx.res().status(StatusCode::Ok).header("content-type", "application/grpc").trailers_only(true);
                     ctx.res().trailer("grpc-status", "13");
@@ -585,6 +577,22 @@ public:
                 } else {
                     ctx.problem(StatusCode::InternalServerError, "Internal Server Error", detail);
                 }
+            }
+        } else {
+            std::string detail = "An internal server error occurred.";
+            try {
+                std::rethrow_exception(ex);
+            } catch (const std::exception& e) {
+                detail = e.what();
+            } catch (...) {
+                detail = "Unknown exception occurred.";
+            }
+            if (ctx.is_grpc()) {
+                ctx.res().status(StatusCode::Ok).header("content-type", "application/grpc").trailers_only(true);
+                ctx.res().trailer("grpc-status", "13");
+                ctx.res().set_trailer_owned("grpc-message", std::move(detail));
+            } else {
+                ctx.problem(StatusCode::InternalServerError, "Internal Server Error", detail);
             }
         }
     }

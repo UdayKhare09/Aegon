@@ -265,6 +265,7 @@ RadixTree::MatchResult RadixTree::match(Request& req) const {
 
     size_t midx = static_cast<size_t>(req.method());
     if (matched_node && midx < matched_node->handlers.size() && matched_node->has_handler[midx]) {
+        req.clear_params();
         for (size_t i = 0; i < extracted_params.count; ++i) {
             req.add_param(extracted_params.entries[i].first, extracted_params.entries[i].second);
         }

@@ -9,6 +9,8 @@ add_library(aegon_http
     v1/FastH1Conn.cpp
     v1/Http1Connection.cpp
     v1/Http1Serializer.cpp
+    v2/FastH2Conn.cpp
+    v2/Hpack.cpp
     v2/Http2Connection.cpp
     v3/Http3Connection.cpp
     v3/Http3Server.cpp
