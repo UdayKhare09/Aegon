@@ -1427,6 +1427,113 @@ int main() {
         std::cout << "  -> PASS: gRPC WINDOW_UPDATE isolation, unique params on async/body routes, & stale file Content-Length passed\n";
     }
 
+    std::cout << "\n[TEST 15] Testing HPACK 0x40 static-index name stability (curl gRPC headers) & HeaderMap FLAG_CONTENT_TYPE on cache hits...\n";
+    {
+        constexpr uint16_t H2C_PORT = 19890;
+        Router r;
+        r.get("/check-ct", [](Context& ctx) {
+            ctx.res().text(std::string(ctx.req().is_grpc() ? "grpc=1" : "grpc=0") + "," +
+                           std::string(ctx.req().header("content-type").value_or("NONE")));
+        });
+        r.post("/echo-hdrs", [](Context& ctx) {
+            std::string out;
+            out.append(ctx.req().is_grpc() ? "grpc=1\n" : "grpc=0\n");
+            for (const auto& h : ctx.req().headers()) {
+                out.append(h.name).append(":").append(h.value).push_back('\n');
+            }
+            ctx.res().text(out);
+        });
+
+        Server s(std::move(r));
+        s.listen(H2C_PORT, "127.0.0.1", Protocol::H2c);
+        std::thread t([&]() { s.run(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+        aegon::core::os_socket_t fd = socket(AF_INET, SOCK_STREAM, 0);
+        assert(aegon::core::is_valid_socket(fd));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(H2C_PORT);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        assert(connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        struct timeval tv{2, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+        auto append_lit_static_idx = [](std::string& dst, uint8_t sidx, std::string_view val) {
+            // 0x40 Incremental Indexing, 6-bit prefix name index
+            if (sidx < 63) {
+                dst.push_back(static_cast<char>(0x40 | sidx));
+            } else {
+                dst.push_back(static_cast<char>(0x40 | 63));
+                dst.push_back(static_cast<char>(sidx - 63));
+            }
+            dst.push_back(static_cast<char>(val.size()));
+            dst.append(val);
+        };
+
+        std::string pkt = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        h2_append_frame(pkt, 0x4, 0x0, 0, {});
+
+        // Stream 1: POST with 0x40 static-indexed user-agent(58), accept(19), content-type(31), then literal te(0x40 0x00)
+        std::string b1;
+        b1.push_back(static_cast<char>(0x83)); // :method POST
+        b1.push_back(static_cast<char>(0x86)); // :scheme http
+        b1.push_back(static_cast<char>(0x04));
+        std::string p1 = "/echo-hdrs";
+        b1.push_back(static_cast<char>(p1.size()));
+        b1.append(p1);
+        append_lit_static_idx(b1, 58, "curl/8.23.0");
+        append_lit_static_idx(b1, 19, "*/*");
+        append_lit_static_idx(b1, 31, "application/grpc");
+        h2_append_lit_hdr(b1, 0x40, "te", "trailers");
+        h2_append_frame(pkt, 0x1, 0x4, 1, b1);
+        h2_append_frame(pkt, 0x0, 0x1, 1, "x");
+
+        // Stream 3 & 5: Identical GET /check-ct + unindexed content-type(31) to exercise both direct HPACK and HpackBlockCache hit!
+        std::string b3;
+        h2_encode_get_path(b3, "/check-ct");
+        b3.push_back(static_cast<char>(0x0f));
+        b3.push_back(static_cast<char>(31 - 15));
+        std::string ct = "application/grpc";
+        b3.push_back(static_cast<char>(ct.size()));
+        b3.append(ct);
+        h2_append_frame(pkt, 0x1, 0x5, 3, b3);
+        h2_append_frame(pkt, 0x1, 0x5, 5, b3);
+        send(fd, pkt.data(), pkt.size(), 0);
+
+        std::string rx;
+        std::vector<RawH2Frame> frames;
+        h2_recv_frames(fd, rx, frames, [](const std::vector<RawH2Frame>& fs) {
+            bool s1 = false, s3 = false, s5 = false;
+            for (const auto& f : fs) {
+                if (f.sid == 1 && f.type == 0x0 && (f.flags & 0x1)) s1 = true;
+                if (f.sid == 3 && f.type == 0x0 && (f.flags & 0x1)) s3 = true;
+                if (f.sid == 5 && f.type == 0x0 && (f.flags & 0x1)) s5 = true;
+            }
+            return s1 && s3 && s5;
+        });
+
+        std::map<uint32_t, std::string> bodies;
+        for (const auto& f : frames) {
+            if (f.type == 0x0) bodies[f.sid].append(f.payload);
+        }
+        assert(bodies[1].find("grpc=1\n") != std::string::npos);
+        assert(bodies[1].find("user-agent:curl/8.23.0\n") != std::string::npos);
+        assert(bodies[1].find("accept:*/*\n") != std::string::npos);
+        assert(bodies[1].find("content-type:application/grpc\n") != std::string::npos);
+        assert(bodies[1].find("te:trailers\n") != std::string::npos);
+        assert(bodies[3] == "grpc=1,application/grpc");
+        assert(bodies[5] == "grpc=1,application/grpc");
+
+        s.stop();
+        aegon::core::os_socket_t wake = socket(AF_INET, SOCK_STREAM, 0);
+        connect(wake, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        aegon::core::close_socket(wake);
+        if (t.joinable()) t.join();
+        aegon::core::close_socket(fd);
+        std::cout << "  -> PASS: HPACK 0x40 static-index name stability & FLAG_CONTENT_TYPE cache parity passed\n";
+    }
+
     std::cout << "\n=======================================================\n";
     std::cout << "ALL HTTP/2 TESTS & BENCHMARKS PASSED SUCCESSFULLY!\n";
     std::cout << "=======================================================\n";

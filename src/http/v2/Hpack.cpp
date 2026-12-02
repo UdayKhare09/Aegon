@@ -674,9 +674,10 @@ HpackStatus hpack_decode_request(const uint8_t* block,
             }
             value_already_safe = true; // already validated (or malformed_stream flagged)
             // Copy if pointing into dyn before mutating dyn table
-            if (name.data() != tmp_name.data() && !(name.data() >= kStaticTable[0].name.data() && name.data() <= kStaticTable[61].name.data())) {
+            if (static_idx == 0 && name.data() != tmp_name.data()) {
                 tmp_name.assign(name.data(), name.size());
                 name = tmp_name;
+                name_stable = false;
             }
             if (value.data() != tmp_val.data()) {
                 tmp_val.assign(value.data(), value.size());
@@ -789,6 +790,11 @@ HpackStatus hpack_decode_request(const uint8_t* block,
                 std::string_view n_view = name_stable ? name : stash_sv(name);
                 std::string_view v_view = (value_in_arena || value_eternal) ? value : stash_sv(value);
                 req.headers().add_raw(n_view, v_view);
+                if (static_idx == 31 || (static_idx == 0 && n_view.size() == 12 && n_view == "content-type")) {
+                    req.headers().mark_flag(HeaderMap::FLAG_CONTENT_TYPE);
+                } else if (static_idx == 33 || (static_idx == 0 && n_view.size() == 4 && n_view == "date")) {
+                    req.headers().mark_flag(HeaderMap::FLAG_DATE);
+                }
             }
         }
     }

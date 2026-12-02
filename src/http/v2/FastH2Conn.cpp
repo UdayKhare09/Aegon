@@ -151,6 +151,7 @@ struct HpackBlockCache {
         StatusCode http_error{StatusCode::Ok};
         bool is_connect{false};
         bool has_cl{false};
+        uint8_t hdr_flags{0};
         uint64_t content_length{0};
         uint16_t path_off{0};
         uint16_t path_len{0};
@@ -220,7 +221,7 @@ struct HpackBlockCache {
             hm.add_raw(std::string_view(s.arena + d.n_off, d.n_len),
                        std::string_view(s.arena + d.v_off, d.v_len));
         }
-        if (s.has_cl) hm.mark_flag(HeaderMap::FLAG_CONTENT_LENGTH);
+        if (s.hdr_flags) hm.mark_flag(static_cast<HeaderMap::Flags>(s.hdr_flags));
         meta.has_method = true;
         meta.has_scheme = true;
         meta.has_path = true;
@@ -266,6 +267,7 @@ struct HpackBlockCache {
         s.http_error = meta.http_error;
         s.is_connect = meta.is_connect;
         s.has_cl = meta.has_content_length;
+        s.hdr_flags = hm.flags();
         s.content_length = meta.content_length;
 
         size_t off = 0;

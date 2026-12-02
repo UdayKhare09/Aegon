@@ -129,6 +129,7 @@ public:
     [[nodiscard]] bool has_content_type() const noexcept { return (flags_ & FLAG_CONTENT_TYPE) != 0; }
     [[nodiscard]] bool has_date() const noexcept { return (flags_ & FLAG_DATE) != 0; }
     [[nodiscard]] bool has_transfer_encoding() const noexcept { return (flags_ & FLAG_TRANSFER_ENCODING) != 0; }
+    [[nodiscard]] uint8_t flags() const noexcept { return flags_; }
 
     [[nodiscard]] size_t size() const noexcept {
         return size_ + heap_headers_.size();
